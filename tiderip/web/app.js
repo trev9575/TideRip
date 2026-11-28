@@ -17,10 +17,17 @@ const E = (it) => (it?.explicit ? '<span class="e">E</span>' : '');
 const LIVE = /\b(live|unplugged|in concert|on stage)\b/i;
 const COMP = /\b(greatest hits|best of|the very best|collection|anthology|essentials?|hits)\b/i;
 
+function store(k, v) {  // tiny per-browser memory for filter choices
+  try { if (v === undefined) return localStorage.getItem('tr_' + k); localStorage.setItem('tr_' + k, v); } catch { /* private mode */ }
+  return null;
+}
+const decadeOf = (it) => { const y = +yearOf(it); return y ? `${Math.floor(y / 10) * 10}s` : ''; };
 const S = {
   st: null, jobs: {}, current: null, queued: new Set(), openJobs: new Set(),
   suggest: { for_you: [], new_hot: [], running: false }, sview: 'For you', sorder: 'Best for me', sfilter: '', shide: false,
-  gaps: { artists: [], results: {}, running: false, sel: new Set(), filter: '' },
+  sgenre: store('sgenre') || '', sdecade: store('sdecade') || '',
+  gaps: { artists: [], results: {}, running: false, sel: new Set(), filter: '', view: store('gview') || 'missing', dups: null },
+  health: null,
   cache: { artist: {}, album: {} }, log: [],
 };
 
@@ -96,6 +103,7 @@ async function route() {
     if (page === 'gaps') return pageGaps();
     if (page === 'downloads') return pageDownloads();
     if (page === 'settings') return pageSettings();
+    if (page === 'health') return pageHealth();
     return pageSearch('');
   } catch (e) { fail(e); }
 }
@@ -398,6 +406,7 @@ async function pageForYou() {
       <input id="sfilter" placeholder="Filter…" value="${esc(S.sfilter)}" style="width:200px">
       <label class="check"><input type="checkbox" id="shide" ${S.shide ? 'checked' : ''}> Hide ones I've queued</label>
       <span class="grow"></span>${selButton('sel-sugg')}</div>
+    <div id="sfacets"></div>
     <div id="slist"></div></div>`);
   $$('#sopts [data-s]').forEach((el) => (el.onchange = () => saveSetting(el.dataset.s, el.type === 'checkbox' ? el.checked : +el.value)));
   const balTxt = (v) => (v <= 20 ? 'mostly popular' : v >= 80 ? 'mostly my listening' : 'a mix of both');
@@ -424,7 +433,11 @@ function renderSuggest() {
   $$('#sorder .chip').forEach((c) => c.classList.toggle('on', c.textContent === S.sorder));
   const hot = S.sview === 'New & Hot';
   let data = (hot ? S.suggest.new_hot : S.suggest.for_you).map((s, i) => ({ ...s, rank: i + 1 }));
+  renderFacets(data, hot);
   if (!data.length) { el.innerHTML = `<div class="empty">${S.suggest.running ? 'Looking for music you might like… this usually takes 1–3 minutes.' : 'No suggestions yet — click ✦ Find suggestions.'}</div>`; return; }
+  if (S.sgenre) data = data.filter((s) => (s.genre || 'Other') === S.sgenre);
+  if (S.sdecade && !hot) data = data.filter((s) => decadeOf(s.album) === S.sdecade);
+  if (!data.length) { el.innerHTML = '<div class="empty">Nothing matches those filters. <a href="javascript:void 0" onclick="S.sgenre=S.sdecade=\'\';store(\'sgenre\',\'\');store(\'sdecade\',\'\');renderSuggest()" style="text-decoration:underline">Show everything</a></div>'; return; }
   if (S.sorder === 'Most popular') data.sort((a, b) => b.popularity - a.popularity);
   const f = S.sfilter.trim().toLowerCase();
   if (f) data = data.filter((s) => `${s.album.title} ${artistOf(s.album)} ${s.because.join(' ')}`.toLowerCase().includes(f));
@@ -435,11 +448,30 @@ function renderSuggest() {
       const a = s.album, k = keep('album', a), d = (a.releaseDate || '').slice(0, 10);
       return `<tr class="r${isQueued('album', a) ? ' q' : ''}" data-k="${k}"><td class="n">${s.rank}</td>
         <td><div class="cell"><img class="th" loading="lazy" src="${img(a.cover, 160)}" alt=""><div><span class="tt">${hot && d >= recent ? '🆕 ' : ''}${esc(a.title)}</span>${E(a)}<div class="ta">${esc(artistOf(a))}</div></div></div></td>
-        <td class="ta">${hot ? d : yearOf(a)}</td><td class="ta">${esc((a.type || 'Album').toLowerCase())}</td><td class="ta">${s.match}%</td><td class="ta">${s.popularity}</td>
+        <td class="ta">${hot ? d : yearOf(a)}</td><td class="ta">${esc((a.type || 'Album').toLowerCase())}${s.genre ? `<div class="dim tiny">${esc(s.genre)}</div>` : ''}</td><td class="ta">${s.match}%</td><td class="ta">${s.popularity}</td>
         <td class="ta">${esc(whyText(s.because))}</td>
         <td class="x"><button class="rowdl" data-dl="${k}" title="Download">⬇</button></td></tr>`;
     }).join('')}</tbody></table>`;
   updateSel();
+}
+function renderFacets(data, hot) {
+  const el = $('#sfacets');
+  if (!el) return;
+  if (!data.length) { el.innerHTML = ''; return; }
+  const count = (f) => data.reduce((m, s) => { const k = f(s); if (k) m[k] = (m[k] || 0) + 1; return m; }, {});
+  const genres = Object.entries(count((s) => s.genre || (s.genre === undefined ? '' : 'Other'))).sort((a, b) => (a[0] === 'Other') - (b[0] === 'Other') || b[1] - a[1]);
+  const decades = hot ? [] : Object.entries(count((s) => decadeOf(s.album))).sort((a, b) => b[0].localeCompare(a[0]));
+  if (S.sgenre && !genres.some(([g]) => g === S.sgenre)) S.sgenre = '';
+  if (S.sdecade && !decades.some(([d]) => d === S.sdecade)) S.sdecade = '';
+  const chip = (kind, val, label, n, on) => `<button class="chip${on ? ' on' : ''}" data-f="${kind}" data-v="${esc(val)}">${esc(label)}${n ? ` <span class="dim">${n}</span>` : ''}</button>`;
+  const waiting = !genres.length && data.some((s) => s.genre === undefined);
+  el.innerHTML = `<div class="facets">
+    <div class="chips"><span class="cap">Genre</span>${genres.length ? chip('g', '', 'All', 0, !S.sgenre) + genres.map(([g, n]) => chip('g', g, g, n, S.sgenre === g)).join('') : `<span class="dim small">${waiting ? 'Looking up genres…' : 'No genre info yet'}</span>`}</div>
+    ${decades.length > 1 ? `<div class="chips"><span class="cap">Decade</span>${chip('d', '', 'Any time', 0, !S.sdecade)}${decades.map(([d, n]) => chip('d', d, d, n, S.sdecade === d)).join('')}</div>` : ''}</div>`;
+  $$('[data-f]', el).forEach((b) => (b.onclick = () => {
+    if (b.dataset.f === 'g') { S.sgenre = b.dataset.v; store('sgenre', S.sgenre); } else { S.sdecade = b.dataset.v; store('sdecade', S.sdecade); }
+    renderSuggest();
+  }));
 }
 function whyText(because) {
   const songs = because.filter((b) => b.startsWith('♪ ')).map((b) => `“${b.slice(2)}”`);
@@ -472,7 +504,7 @@ function gapVisible(res) {
 }
 async function pageGaps() {
   const st = S.st.settings;
-  main(`<div class="page"><h1>Fill the gaps</h1><div class="sub">Albums by artists you already have that aren't in your library yet.</div>
+  main(`<div class="page"><h1>Fill the gaps</h1><div class="sub">Albums by artists you already have that aren't in your library yet, albums you only have part of, and albums you have twice. Your library is only read, never changed.</div>
     <div class="box"><div class="row"><b>Library:</b> <span>${esc(S.st.library.text)}</span><a class="pill sm" href="#/settings" onclick="setTimeout(()=>scrollToId('library'),50)">Change</a></div>
       <div class="row" style="margin-top:12px"><button class="pill primary sm" id="gtop">⌕ Check my top</button><input type="number" id="gn" min="5" max="3000" value="${st.gaps_top ?? 50}"> artists
         <button class="pill sm" id="gsel">Check selected artists</button><button class="pill sm hidden" id="gstop">■ Stop</button>
@@ -481,7 +513,9 @@ async function pageGaps() {
         <label class="check"><input type="checkbox" data-g="gaps_live" ${st.gaps_live !== false ? 'checked' : ''}> Hide live albums</label>
         <label class="check"><input type="checkbox" data-g="gaps_comp" ${st.gaps_comp !== false ? 'checked' : ''}> Hide hits / compilations</label></div>
       <div class="progress"><div id="gprog"></div></div><div id="gstat" class="small muted"></div></div>
-    <div class="split"><div><div class="row" style="justify-content:space-between;margin-bottom:8px"><b>Your artists</b><input id="gfilter" placeholder="Filter…" style="width:160px" value="${esc(S.gaps.filter)}"></div>
+    <div class="toolbar"><div class="chips" id="gtabs">${[['missing', 'Missing albums'], ['partial', 'Incomplete albums'], ['dups', 'Duplicates']].map(([v, t]) => `<button class="chip" data-v="${v}">${t}</button>`).join('')}</div><span class="grow"></span><input id="gfilter" placeholder="Filter artists / albums…" style="width:220px" value="${esc(S.gaps.filter)}"></div>
+    <div id="gview-partial" class="hidden"></div><div id="gview-dups" class="hidden"></div>
+    <div class="split" id="gview-missing"><div><div class="row" style="justify-content:space-between;margin-bottom:8px"><b>Your artists</b></div>
         <div class="list" id="gaps-artists"></div></div>
       <div><div class="row" style="justify-content:space-between;margin-bottom:8px"><b id="gright">Missing albums</b>
         <div class="row">${selButton('sel-gaps')}<button class="pill sm" id="gall">⬇ Download everything missing</button></div></div>
@@ -491,15 +525,88 @@ async function pageGaps() {
   $('#gsel').onclick = () => { const a = [...S.gaps.sel]; if (!a.length) return status('Select artists on the left first (Ctrl/Shift-click).', 'warn'); gapsScan({ artists: a }); };
   $('#gstop').onclick = () => api('/api/gaps/stop', { method: 'POST' });
   $('#gall').onclick = gapsDownloadAll;
-  $('#gfilter').oninput = (e) => { S.gaps.filter = e.target.value; gapsRenderArtists(); };
+  $('#gfilter').oninput = (e) => { S.gaps.filter = e.target.value; gapsRenderArtists(); if (S.gaps.view !== 'missing') gapsView(); };
   $$('[data-g]').forEach((el) => (el.onchange = async () => { await saveSetting(el.dataset.g, el.checked); gapsRenderArtists(); gapsShowMissing(); }));
-  gapsButtons();
+  $$('#gtabs .chip').forEach((c) => (c.onclick = () => { S.gaps.view = c.dataset.v; store('gview', c.dataset.v); gapsView(); }));
+  gapsButtons(); gapsView();
   if (!S.gaps.artists.length && S.st.library.kind) {
     $('#gstat').textContent = 'Reading your library…';
     try { const r = await api('/api/gaps/load', { method: 'POST' }); S.gaps.artists = r.artists; $('#gstat').textContent = `Your library: ${r.artists.length} artists. Choose how many to check, or select artists and check those.`; }
     catch (e) { $('#gstat').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
   } else if (!S.st.library.kind) $('#gstat').innerHTML = 'Connect your library in <a href="#/settings" style="text-decoration:underline">Settings</a> first.';
   gapsRenderArtists(); gapsShowMissing();
+}
+function gapsView() {
+  const v = S.gaps.view;
+  $$('#gtabs .chip').forEach((c) => c.classList.toggle('on', c.dataset.v === v));
+  ['missing', 'partial', 'dups'].forEach((x) => $(`#gview-${x}`)?.classList.toggle('hidden', x !== v));
+  if (v === 'partial') gapsRenderPartial();
+  if (v === 'dups') gapsRenderDups();
+}
+const allPartials = () => Object.values(S.gaps.results).filter((r) => r.status === 'ok').flatMap((r) => r.partial || []);
+function gapsRenderPartial() {
+  const el = $('#gview-partial');
+  if (!el) return;
+  const f = S.gaps.filter.trim().toLowerCase();
+  const rows = allPartials().filter((p) => !f || `${p.lib_artist} ${p.title}`.toLowerCase().includes(f));
+  const checked = Object.keys(S.gaps.results).length;
+  if (!rows.length) {
+    el.innerHTML = `<div class="empty">${checked ? `None of the ${checked} artists checked so far have incomplete albums ✓<br><span class="small">Check more artists with the button above.</span>`
+      : 'Press “Check my top … artists” above. Each of your albums is compared with the closest edition on Tidal (or Deezer), and the ones where you\'re missing songs show up here.'}</div>`;
+    return;
+  }
+  const songs = rows.reduce((n, p) => n + (p.total - p.have), 0);
+  el.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:10px"><span class="muted small">${rows.length} album${rows.length > 1 ? 's' : ''} you only partly have — ${songs} songs missing. Only the missing songs download, into the album's existing folder when TideRip can find it.</span>
+      <button class="pill sm" id="gpall">⬇ Get all ${songs} missing songs</button></div>
+    <table class="tracks"><thead><tr><th>Album</th><th>You have</th><th>Year</th><th class="x"></th></tr></thead><tbody>${rows.map((p) => {
+    const k = keep('partial', p), a = p.album || {}, q = isQueued('album', a), pct = Math.round(100 * p.have / p.total);
+    return `<tr class="r${q ? ' q' : ''}"><td><div class="cell"><img class="th" loading="lazy" src="${img(a.cover, 160)}" alt=""><div><span class="tt">${esc(p.title)}</span>${srcBadge(a)}<div class="ta">${esc(p.lib_artist)}</div></div></div></td>
+      <td><div class="small">${p.have} of ${p.total} songs</div><div class="mini" style="width:140px;margin-top:4px"><div style="width:${pct}%"></div></div></td>
+      <td class="ta">${esc(p.year || yearOf(a))}</td>
+      <td style="text-align:right;white-space:nowrap">${q ? '<span class="small ok">✓ Queued</span>' : `<button class="pill sm" data-cp="${k}">⬇ Get ${p.total - p.have} missing</button>`}
+        <button class="ghost small" title="Open on ${isDz(a) ? 'Deezer data' : 'Tidal'}" data-open="${keep('album', a)}">›</button></td></tr>`;
+  }).join('')}</tbody></table>`;
+  $$('[data-cp]', el).forEach((b) => (b.onclick = () => completeAlbum(REG.get(b.dataset.cp)[1], b)));
+  $$('[data-open]', el).forEach((b) => (b.onclick = () => openItem(...REG.get(b.dataset.open))));
+  $('#gpall').onclick = async () => {
+    const todo = rows.filter((p) => !isQueued('album', p.album));
+    if (!todo.length) return status('They are all queued already.', 'warn');
+    if (!confirm(`Download the ${todo.reduce((n, p) => n + p.total - p.have, 0)} missing songs from ${todo.length} albums?`)) return;
+    for (const p of todo) await completeAlbum(p, null, true);
+    toast(`⬇ Queued the missing songs from ${todo.length} albums`, 'done', () => go('#/downloads'));
+    gapsRenderPartial();
+  };
+}
+async function completeAlbum(p, btn, quiet = false) {
+  if (!S.st?.logged_in) { toast('Sign in to Tidal first', 'skipped'); return startLogin(); }
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking your copy…'; }
+  try {
+    const r = await api('/api/complete', { method: 'POST', body: { artist: p.lib_artist, title: p.title, key: p.key, album: p.album } });
+    S.queued.add(qkey('album', p.album));
+    if (!quiet) toast(r.added ? `⬇ Getting the songs missing from “${p.title}”${r.into ? ' — into its existing folder' : ''}` : 'That album is already in the queue.', r.added ? 'done' : 'skipped', () => go('#/downloads'));
+  } catch (e) { fail(e); }
+  if (!quiet) gapsRenderPartial();
+}
+async function gapsRenderDups(fresh = false) {
+  const el = $('#gview-dups');
+  if (!el) return;
+  if (!S.st.library.kind) { el.innerHTML = '<div class="empty">Connect your library in Settings first.</div>'; return; }
+  if (!S.gaps.dups || fresh) {
+    el.innerHTML = '<div class="empty">Looking through your library for albums you have more than once…</div>';
+    try { S.gaps.dups = await api(`/api/duplicates${fresh ? '?fresh=1' : ''}`); } catch (e) { el.innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
+    if (S.gaps.view !== 'dups') return;
+  }
+  const d = S.gaps.dups, f = S.gaps.filter.trim().toLowerCase();
+  const groups = d.groups.filter((g) => !f || `${g.artist} ${g.title}`.toLowerCase().includes(f));
+  const head = `<div class="row" style="justify-content:space-between;margin-bottom:10px"><span class="muted small">${d.groups.length
+    ? `${d.groups.length} album${d.groups.length > 1 ? 's are' : ' is'} in your library more than once (${d.extra} extra cop${d.extra > 1 ? 'ies' : 'y'}), out of ${d.albums.toLocaleString()} albums. This is only a report — TideRip never deletes anything; tidy them up in ${d.kind === 'plex' ? 'Plex or ' : ''}your file manager.`
+    : `No duplicates in your ${d.albums.toLocaleString()} albums ✓`}</span><button class="pill sm" id="gdre">↻ Re-read library</button></div>`;
+  el.innerHTML = head + groups.map((g) => `<div class="box dup"><div class="row"><b>${esc(g.title)}</b><span class="muted">— ${esc(g.artist)}</span>
+      <span class="badge ${g.exact ? 'miss' : ''}">${g.exact ? 'identical copies' : 'different editions'}</span></div>
+    <table class="tracks" style="margin-top:6px"><thead><tr><th>Filed as</th><th>Songs</th><th>Year</th><th>Format</th><th>Where</th></tr></thead><tbody>${g.copies.map((c) => `<tr>
+      <td class="ta">${esc(c.artist)} — ${esc(c.title)}</td><td class="ta">${c.tracks || '?'}</td><td class="ta">${esc(c.year || '')}</td><td class="ta">${esc(c.fmt || '')}</td>
+      <td class="ta mono small" style="word-break:break-all">${c.link ? `<a href="${esc(c.link)}" target="_blank" rel="noopener" style="text-decoration:underline">Open in Plex ↗</a> ` : ''}${esc(c.path || '')}</td></tr>`).join('')}</tbody></table></div>`).join('');
+  $('#gdre').onclick = () => gapsRenderDups(true);
 }
 function gapsButtons() {
   if (!$('#gtop')) return;
@@ -518,7 +625,9 @@ function gapsRenderArtists() {
     const r = S.gaps.results[a.artist];
     let b = '<span class="badge">not checked</span>';
     if (r) b = r.status !== 'ok' ? `<span class="badge">${r.status.includes('not found') ? 'not found' : 'error'}</span>`
-      : (gapVisible(r).length ? `<span class="badge miss">${gapVisible(r).length} missing</span>` : '<span class="badge ok">✓ complete</span>');
+      : (gapVisible(r).length || (r.partial || []).length
+        ? [gapVisible(r).length ? `<span class="badge miss">${gapVisible(r).length} missing</span>` : '', (r.partial || []).length ? `<span class="badge part" title="Albums you only partly have">${r.partial.length} partial</span>` : ''].join('')
+        : '<span class="badge ok">✓ complete</span>');
     const k = keep('gapartist', a.artist);
     return `<div class="li${S.gaps.sel.has(a.artist) ? ' sel' : ''}" data-k="${k}" data-artist="${esc(a.artist)}"><span class="nm">${esc(a.artist)}</span><span class="dim small">${a.owned}</span>${b}</div>`;
   }).join('');
@@ -584,14 +693,31 @@ function toggleJob(id) {
 function pageDownloads() {
   const jobs = Object.values(S.jobs).sort((a, b) => a.added - b.added);
   main(`<div class="page"><h1>Downloads</h1><div class="sub">Each item downloads in its own background process, with automatic retries. Click an item to see every song.</div>
-    <div class="toolbar"><button class="pill sm" onclick="stopCurrent()">■ Stop current download</button><button class="pill sm" onclick="clearFinished()">Clear finished</button></div>
+    <div class="toolbar"><button class="pill sm" id="pausebtn" onclick="togglePause()"></button><button class="pill sm" onclick="stopCurrent()">■ Stop current download</button><button class="pill sm" onclick="clearFinished()">Clear finished</button>
+      <span id="paused-note" class="small warn"></span></div>
     <div id="jobs">${jobs.map(jobHTML).join('') || '<div class="empty">Nothing queued yet. Find something on the Search, For you or Fill the gaps pages and press ⬇.</div>'}</div>
-    <details style="margin-top:20px"><summary class="muted small" style="cursor:pointer">Details (log)</summary><div id="log">${S.log.map((l) => esc(l.line)).join('\n')}</div></details></div>`);
+    <details style="margin-top:20px"><summary class="muted small" style="cursor:pointer">Details (log)</summary><div id="log">${S.log.map((l) => esc(l.line)).join('\n')}</div></details></div>`);  pauseUI();
 }
 function renderJob(j) {
   const el = $(`#job-${j.id}`);
   if (el) el.outerHTML = jobHTML(j);
   else if ($('#jobs')) { if (!$('#jobs .job')) $('#jobs').innerHTML = ''; $('#jobs').insertAdjacentHTML('beforeend', jobHTML(j)); }
+}
+function pauseUI() {
+  const p = !!S.st?.paused;
+  const b = $('#pausebtn');
+  if (b) { b.textContent = p ? '▶ Resume downloads' : '❚❚ Pause all downloads'; b.classList.toggle('primary', p); }
+  if ($('#paused-note')) $('#paused-note').textContent = p ? 'Paused — nothing will download until you resume (this is remembered if the container restarts).' : '';
+  const nb = $('#now-pause');
+  if (nb) { nb.textContent = p ? '▶' : '❚❚'; nb.title = p ? 'Resume downloads' : 'Pause all downloads (the current one goes back to the front of the queue)'; nb.classList.toggle('on', p); }
+}
+async function togglePause() {
+  const want = !S.st.paused;
+  try {
+    await api('/api/queue/pause', { method: 'POST', body: { paused: want } });
+    S.st.paused = want; pauseUI(); updateNow();
+    toast(want ? '❚❚ Downloads paused — finished songs are kept' : '▶ Downloads resumed', want ? 'skipped' : 'done');
+  } catch (e) { fail(e); }
 }
 async function removeJob(id) { try { await api('/api/jobs/remove', { method: 'POST', body: { ids: [id] } }); } catch (e) { fail(e); } }
 async function clearFinished() { try { await api('/api/jobs/clear', { method: 'POST' }); } catch (e) { fail(e); } }
@@ -605,9 +731,10 @@ function updateNow() {
   const waiting = Object.values(S.jobs).filter((x) => x.status === 'Queued').length;
   const active = Object.values(S.jobs).filter((x) => ['Queued', 'Downloading…'].includes(x.status)).length;
   $('#nav-count').textContent = active || '';
+  pauseUI();
   if (!j) {
-    $('#now-title').textContent = 'Nothing downloading';
-    $('#now-sub').textContent = waiting ? `${waiting} waiting in the queue` : 'Pick an album and press ⬇';
+    $('#now-title').textContent = S.st?.paused && waiting ? 'Downloads paused' : 'Nothing downloading';
+    $('#now-sub').textContent = waiting ? `${waiting} waiting in the queue${S.st?.paused ? ' — press ▶ to resume' : ''}` : 'Pick an album and press ⬇';
     $('#now-state').textContent = ''; $('#now-left').textContent = ''; $('#now-right').textContent = '';
     $('#now-bar').style.width = '0'; $('#now-img').src = BLANK; return;
   }
@@ -621,6 +748,38 @@ function updateNow() {
   const src = img(j.cover, 160);
   if ($('#now-img').getAttribute('src') !== src) $('#now-img').src = src;
   $('#now-img').style.borderRadius = j.round ? '50%' : '4px';
+}
+
+// ------------------------------------------------------------------ Health
+const HICON = { ok: '✓', warn: '!', bad: '✕', off: '–' };
+async function pageHealth() {
+  main(`<div class="page"><h1>Health</h1><div class="sub">Everything TideRip depends on, checked right now.</div>
+    <div class="toolbar"><button class="pill primary sm" id="hre">↻ Check again</button><span id="hat" class="small muted"></span></div>
+    <div id="hlist"><div class="empty">Checking Tidal, the VPN, Deezer, your library and the disks…</div></div></div>`);
+  $('#hre').onclick = () => loadHealth(true);
+  if (S.health) renderHealth();
+  await loadHealth(true);
+}
+async function loadHealth(deep) {
+  if ($('#hre')) { $('#hre').disabled = true; $('#hre').textContent = 'Checking…'; }
+  try { S.health = await api(`/api/health?deep=${deep ? 1 : 0}`); } catch (e) { if ($('#hlist')) $('#hlist').innerHTML = `<div class="empty err">${esc(e.message)}</div>`; }
+  if ($('#hre')) { $('#hre').disabled = false; $('#hre').textContent = '↻ Check again'; }
+  healthDot(); renderHealth();
+}
+function healthDot() {
+  const w = S.health?.worst ?? 1, el = $('#nav-health');
+  if (el) { el.className = `hdot h-${['off', 'ok', 'warn', 'bad'][w]}`; el.title = ['', 'All good', 'Something needs a look', 'Something is broken'][w]; }
+}
+function renderHealth() {
+  const el = $('#hlist');
+  if (!el || !S.health) return;
+  const h = S.health;
+  $('#hat').textContent = `Checked ${new Date(h.at * 1000).toLocaleTimeString()} · TideRip ${h.version}`;
+  el.innerHTML = `<div class="hgrid">${h.checks.map((c) => `<div class="hcard h-${c.state}"><div class="hic">${HICON[c.state]}</div>
+      <div><div class="b">${esc(c.name)}</div><div class="small">${esc(c.text)}</div>${c.hint ? `<div class="tiny muted" style="margin-top:4px">${esc(c.hint)}</div>` : ''}</div></div>`).join('')}</div>
+    <h2 style="margin-top:26px">Recent problems</h2>${h.errors.length
+    ? `<div id="log" style="max-height:340px">${h.errors.map((e) => `${new Date(e.t * 1000).toLocaleString()}  ${esc(e.line)}`).join('\n')}</div>`
+    : '<div class="muted small">No errors or warnings since TideRip started ✓</div>'}`;
 }
 
 // ------------------------------------------------------------------ Settings
@@ -782,6 +941,7 @@ function onEvent(ev) {
       updateNow(); break;
     }
     case 'current': S.current = d; updateNow(); break;
+    case 'paused': if (S.st) S.st.paused = d; updateNow(); break;
     case 'jobs_removed': d.forEach((id) => { delete S.jobs[id]; $(`#job-${id}`)?.remove(); }); updateNow(); break;
     case 'toast': toast(d.text, d.tag, () => go('#/downloads')); break;
     case 'log': S.log.push(d); if (S.log.length > 600) S.log.shift(); { const l = $('#log'); if (l) { l.textContent += '\n' + d.line; l.scrollTop = l.scrollHeight; } } break;
@@ -796,15 +956,17 @@ function onEvent(ev) {
       break;
     }
     case 'suggest_progress': if ($('#sprog')) { $('#sprog').style.width = `${d.pct}%`; $('#sstat').textContent = d.text; } status(d.text); break;
-    case 'suggest_done': S.suggest = { ...d, running: false }; toast(`✦ ${d.for_you.length} suggestions and ${d.new_hot.length} new releases ready`, 'done', () => go('#/foryou'));
+    case 'suggest_done': if (d.quiet) { if (!S.suggest.running) { S.suggest = { ...d, running: false }; renderSuggest(); } break; }
+      S.suggest = { ...d, running: false }; toast(`✦ ${d.for_you.length} suggestions and ${d.new_hot.length} new releases ready`, 'done', () => go('#/foryou'));
       if ($('#sbtn')) { $('#sbtn').disabled = false; $('#sbtn').textContent = '✦ Find suggestions again'; } renderSuggest(); break;
     case 'suggest_failed': S.suggest.running = false; fail(new Error(d.error)); if ($('#sbtn')) { $('#sbtn').disabled = false; $('#sbtn').textContent = '✦ Find suggestions'; } renderSuggest(); break;
-    case 'gap': S.gaps.results[d.artist] = d; gapsRenderArtists(); if (S.gaps.sel.has(d.artist)) gapsShowMissing(); gapsButtons(); break;
+    case 'gap': S.gaps.results[d.artist] = d; gapsRenderArtists(); if (S.gaps.sel.has(d.artist)) gapsShowMissing(); gapsButtons(); if (S.gaps.view === 'partial') gapsRenderPartial(); break;
     case 'gaps_progress': if ($('#gprog')) { $('#gprog').style.width = `${d.pct}%`; $('#gstat').textContent = d.text; } break;
     case 'gaps_done': {
       S.gaps.running = false; gapsButtons();
       const total = Object.values(S.gaps.results).reduce((n, r) => n + (r.status === 'ok' ? gapVisible(r).length : 0), 0);
-      if (total) toast(`◐ ${total} albums missing from your library`, 'done', () => go('#/gaps'));
+      const part = allPartials().length;
+      if (total || part) toast(`◐ ${total} albums missing${part ? `, ${part} incomplete` : ''}`, 'done', () => go('#/gaps'));
       break;
     }
     default: break;
@@ -836,4 +998,6 @@ async function loadState() {
   try { await loadState(); } catch (e) { main(`<div class="page"><div class="empty"><div class="big">Can't reach TideRip</div>${esc(e.message)}</div></div>`); return; }
   connectEvents();
   route();
+  const bg = () => api('/api/health?deep=0').then((h) => { S.health = h; healthDot(); }).catch(() => {});
+  setTimeout(bg, 4000); setInterval(bg, 10 * 60 * 1000);
 })();

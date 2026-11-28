@@ -153,8 +153,9 @@ TRACK_TEXT = {
     "rechecking": ("Re-checking with Tidal…", "skipped"),
     "unavailable_final": ("✗ Not available on Tidal", "failed"),
     "swapped": ("⇄ Done (another Tidal version)", "done"),
+    "have": ("✓ Already in your library", "done"),
 }
-FINISHED = ("ok", "skipped", "swapped", "unavailable_final")
+FINISHED = ("ok", "skipped", "swapped", "unavailable_final", "have")
 
 
 def job_status_text(status: str) -> tuple[str, str]:
@@ -215,7 +216,7 @@ class JobView:
                 if state == "ok" and t["state"] == "swapped":
                     state = "swapped"
                 t["state"] = state
-                if state in ("ok", "swapped", "skipped"):
+                if state in ("ok", "swapped", "skipped", "have"):
                     t["frac"], t["speed"] = 1.0, 0.0
                 elif state != "downloading":
                     t["speed"] = 0.0
@@ -223,6 +224,12 @@ class JobView:
                         t["frac"] = 0.0
                 if state == "error" and len(args) > 2:
                     t["err"] = C.friendly_error(RuntimeError(args[2]))
+
+    def reset_unfinished(self):
+        """Anything that was mid-flight starts over (finished songs are kept)."""
+        for t in self.tracks.values():
+            if t.get("state") not in ("ok", "swapped", "skipped", "unavailable_final", "error", "have"):
+                t.update({"state": "waiting", "frac": 0.0, "speed": 0.0})
 
     def to_disk(self) -> dict:
         j = self.job
@@ -258,7 +265,7 @@ class JobView:
                 ttext, ttag = ("■ Stopped" if j.status == "Cancelled" else "—"), "muted"
             tracks.append({**t, "text": ttext, "tag": ttag, "album_title": self.albums.get(t["album"], "")})
         total = len(tracks)
-        good = sum(1 for t in self.tracks.values() if t["state"] in ("ok", "swapped", "skipped"))
+        good = sum(1 for t in self.tracks.values() if t["state"] in ("ok", "swapped", "skipped", "have"))
         frac = (sum(1.0 if t["state"] in FINISHED else t["frac"] for t in self.tracks.values()) / total
                 if total else (1.0 if tag == "done" else 0.0))
         speed = sum(t["speed"] for t in self.tracks.values())
@@ -294,7 +301,7 @@ class State:
         self.ui = _UiAdapter(self)
         self.backend = C.Backend(self.ui)
         self.backend.find_alternates = self.settings.get("find_alternates", True)
-        self.downloads = C.DownloadManager(self.ui)
+        self.downloads = C.DownloadManager(self.ui, paused=bool(self.settings.get("queue_paused", False)))
         self.deezer = C.Deezer()
         self.backend.deezer = self.deezer      # suggestions / Fill the gaps fall back to Deezer too
         self.page_cache: dict = {}             # Tidal artist/album pages, kept for a day
@@ -311,6 +318,8 @@ class State:
         self.gaps_running = False
         self.login_task = None
         self.lib_cache: dict = {}
+        self.gaps_details: dict = {}
+        self.genre_running = False
         self._queue_dirty = False
 
     # ---------- persistence helpers
@@ -356,9 +365,7 @@ class State:
             self.jobs[jv.job.row] = jv
             if jv.job.status in ("Queued", "Downloading…"):
                 jv.job.status = "Queued"
-                for t in jv.tracks.values():  # anything that was mid-flight starts over (finished songs are kept)
-                    if t.get("state") not in ("ok", "swapped", "skipped", "unavailable_final", "error"):
-                        t.update({"state": "waiting", "frac": 0.0, "speed": 0.0})
+                jv.reset_unfinished()
                 self.queued_keys.add((jv.job.media_type, jv.job.item_id))
                 opts = opts or self.download_opts()
                 self.downloads.submit(jv.job, opts)
@@ -378,6 +385,8 @@ class State:
             if jv is None or jv.job.status == "Removed":
                 return
             jv.job.status = status
+            if status == "Queued":  # paused: it goes back to the front of the queue
+                jv.reset_unfinished()
             if status not in ("Queued", "Downloading…"):
                 if status.startswith(("Failed", "Unavailable")) or status == "Cancelled":
                     self.queued_keys.discard((jv.job.media_type, jv.job.item_id))
@@ -432,16 +441,27 @@ class State:
             return {"kind": "folder", "text": f"Music folder: {self.settings.get('library_path', '')}"}
         return {"kind": "", "text": "Not connected yet"}
 
-    def read_library(self, progress) -> tuple[dict, dict | None]:
-        """Blocking. Returns (library, plays or None)."""
+    def plex(self) -> "C.PlexReadOnly":
+        return C.PlexReadOnly(self.settings.get("plex_url", ""), self.settings.get("plex_token", ""))
+
+    def read_details(self, progress) -> list:
+        """Blocking. Your library album by album (see core.album_record)."""
         kind = self.settings.get("library_kind", "")
         if kind == "plex":
-            plex = C.PlexReadOnly(self.settings.get("plex_url", ""), self.settings.get("plex_token", ""))
-            return plex.library_with_plays(self.settings.get("plex_section", ""), progress)
-        path = self.settings.get("library_path", "")
-        if kind in ("csv", "folder") and path and os.path.exists(path):
-            return C.load_library(path, progress), None
-        raise RuntimeError("Connect your library first (Settings → Your library).")
+            details = self.plex().albums(self.settings.get("plex_section", ""), progress)
+        else:
+            path = self.settings.get("library_path", "")
+            if kind not in ("csv", "folder") or not path or not os.path.exists(path):
+                raise RuntimeError("Connect your library first (Settings → Your library).")
+            details = C.load_library_details(path, progress)
+        self.lib_cache.update({"key": _lib_key(self), "details": details, "t": time.time(),
+                               "index": C.OwnedIndex(C.details_to_library(details)[0])})
+        return details
+
+    def read_library(self, progress) -> tuple[dict, dict | None]:
+        """Blocking. Returns (library, plays or None)."""
+        lib, plays = C.details_to_library(self.read_details(progress))
+        return lib, (plays if self.settings.get("library_kind") == "plex" else None)
 
     # ---------- downloads
     def download_opts(self) -> dict:
@@ -464,7 +484,9 @@ class State:
             if any((jv.job.media_type, jv.job.item_id) == key and jv.job.status in ("Queued", "Downloading…")
                    for jv in self.jobs.values()):
                 continue
-            if mtype == "artist":
+            if it.get("_label"):
+                label = str(it.pop("_label"))[:200]
+            elif mtype == "artist":
                 label = f"{it.get('name', '')} — everything"
             else:
                 artist = C.item_artist(it)
@@ -548,6 +570,7 @@ async def state(request):
         "qualities": [{"label": l, "value": v} for l, v in C.QUALITIES],
         "jobs": [jv.to_dict() for jv in st.jobs.values()],
         "current": st.downloads.current.row if st.downloads.current else None,
+        "paused": st.downloads.paused,
         "log": list(st.log)[-200:],
         "suggest": {"running": st.suggest_running, "at": st.suggest.get("at", 0), "for_you": [], "new_hot": []},
         "gaps": {"running": st.gaps_running, "results": st.gaps_results,
@@ -770,10 +793,19 @@ async def _library_index(st: "State"):
         return None
     async with _lib_lock:
         c = st.lib_cache
-        if c.get("key") != _lib_key(st) or time.time() - c.get("t", 0) > 900:
-            lib, _ = await asyncio.get_running_loop().run_in_executor(None, lambda: st.read_library(lambda *a: None))
-            c.update({"key": _lib_key(st), "lib": lib, "index": C.OwnedIndex(lib), "t": time.time()})
+        if c.get("key") != _lib_key(st) or time.time() - c.get("t", 0) > 900 or "index" not in c:
+            await asyncio.get_running_loop().run_in_executor(None, lambda: st.read_details(lambda *a: None))
         return c["index"]
+
+
+async def _library_details(st: "State", fresh: bool = False) -> list:
+    """Your library album by album, read at most every 15 minutes (or now, with fresh=True)."""
+    if fresh and st.settings.get("library_kind"):
+        async with _lib_lock:
+            await asyncio.get_running_loop().run_in_executor(None, lambda: st.read_details(lambda *a: None))
+    else:
+        await _library_index(st)
+    return st.lib_cache.get("details") or []
 
 
 @routes.post("/api/owned")
@@ -945,6 +977,7 @@ async def library_upload(request):
                         "library_name": request.headers.get("X-Filename", "library.csv")[:120]})
     st.save_settings()
     st.gaps_lib = {}
+    st.lib_cache.clear()
     return ok(library=st.library_desc(), artists=len(lib), albums=sum(len(v) for v in lib.values()))
 
 
@@ -979,7 +1012,21 @@ async def _fresh_suggestions(st: "State") -> dict:
 
 @routes.get("/api/suggest")
 async def suggest_get(request):
-    return web.json_response(await _fresh_suggestions(S(request)))
+    st = S(request)
+    items = st.suggest.get("for_you", []) + st.suggest.get("new_hot", [])
+    if items and not st.suggest_running and not st.genre_running and any("genre" not in x for x in items):
+        async def fill():  # suggestions saved by an older version: add genres in the background
+            st.genre_running = True
+            try:
+                await C.add_genres(st.deezer, items)
+                st._save_json("suggestions.json", st.suggest)
+                st.bus.publish("suggest_done", {**await _fresh_suggestions(st), "quiet": True})
+            except Exception as e:  # noqa: BLE001
+                log.warning("Couldn't look up genres: %s", e)
+            finally:
+                st.genre_running = False
+        asyncio.ensure_future(fill())
+    return web.json_response(await _fresh_suggestions(st))
 
 
 @routes.post("/api/suggest")
@@ -1016,8 +1063,14 @@ async def suggest(request):
                                                 bool(s.get("inc_eps", False)), bool(s.get("inc_own", False)),
                                                 progress, int(s.get("new_days", 90)), bool(s.get("new_singles", True)),
                                                 plays, top, int(s.get("balance", 50)) / 100)
-            st.suggest = {"for_you": [suggestion_dict(x) for x in out], "new_hot": [suggestion_dict(x) for x in hot],
-                          "at": time.time()}
+            fresh = {"for_you": [suggestion_dict(x) for x in out], "new_hot": [suggestion_dict(x) for x in hot],
+                     "at": time.time()}
+            progress("Sorting suggestions by genre…", 100)
+            try:
+                await C.add_genres(st.deezer, fresh["for_you"] + fresh["new_hot"], progress)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Couldn't look up genres: %s", e)
+            st.suggest = fresh
             st._save_json("suggestions.json", st.suggest)
             st.suggest_running = False
             st.bus.publish("suggest_done", await _fresh_suggestions(st))
@@ -1035,12 +1088,17 @@ async def suggest(request):
 async def gaps_load(request):
     st = S(request)
     try:
-        lib, _ = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: st.read_library(lambda t, p: st.bus.publish("gaps_progress", {"text": t, "pct": p})))
+        async with _lib_lock:
+            details = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: st.read_details(lambda t, p: st.bus.publish("gaps_progress", {"text": t, "pct": p})))
     except Exception as e:  # noqa: BLE001
         return web.json_response({"error": str(e)}, status=400)
+    lib, _ = C.details_to_library(details)
     skip = {C.norm("Various Artists"), C.norm("Various"), C.norm("Unknown Artist"), ""}
     st.gaps_lib = {a: t for a, t in lib.items() if C.norm(a) not in skip}
+    st.gaps_details = collections.defaultdict(list)
+    for r in details:
+        st.gaps_details[r["artist"]].append(r)
     return web.json_response({"artists": sorted(({"artist": a, "owned": len(t)} for a, t in st.gaps_lib.items()),
                                                 key=lambda x: (-x["owned"], x["artist"].casefold()))})
 
@@ -1074,7 +1132,8 @@ async def gaps_scan(request):
     async def run():
         st.gaps_running = True
         try:
-            await C.scan_gaps(st.backend, st.gaps_lib, artists, opts, on_result, progress, st.gaps_cancel)
+            await C.scan_gaps(st.backend, st.gaps_lib, artists, opts, on_result, progress, st.gaps_cancel,
+                              st.gaps_details)
         except Exception as e:  # noqa: BLE001
             progress(f"✗ {C.friendly_error(e)}", 100)
         finally:
@@ -1090,6 +1149,251 @@ async def gaps_scan(request):
 async def gaps_stop(request):
     S(request).gaps_cancel.set()
     return ok()
+
+
+# ---------- pause / resume the whole queue (remembered across restarts)
+@routes.post("/api/queue/pause")
+async def queue_pause(request):
+    st = S(request)
+    b = await body(request)
+    paused = bool(b.get("paused", True))
+    st.settings["queue_paused"] = paused
+    st.save_settings()
+    if paused:
+        await asyncio.get_running_loop().run_in_executor(None, st.downloads.pause)
+    else:
+        st.downloads.resume()
+    st.bus.publish("paused", paused)
+    return ok(paused=paused)
+
+
+# ---------- complete an album you only partly have
+def _find_record(details: list, artist: str, title: str, key=None):
+    if key:
+        for r in details:
+            if r.get("key") and str(r["key"]) == str(key):
+                return r
+    na, nt = C.norm(artist), C.norm(title)
+    return next((r for r in details if C.norm(r["artist"]) == na and C.norm(r["title"]) == nt), None) or \
+        next((r for r in details if C.norm(r["title"]) == nt and (na in C.norm(r["artist"]) or C.norm(r["artist"]) in na)),
+             None)
+
+
+def _songs_you_have(st: "State", rec: dict) -> tuple[list, str | None]:
+    """Blocking. (titles of the songs you have of this album, its folder inside this container or None)."""
+    roots = [st.settings.get("folder") or MUSIC_DIR, MUSIC_DIR]
+    if st.settings.get("library_kind") == "folder":
+        roots.append(st.settings.get("library_path", ""))
+    songs, path = list(rec.get("songs") or []), rec.get("path")
+    if st.settings.get("library_kind") == "plex" and rec.get("key"):
+        try:
+            tracks = st.plex().album_tracks(rec["key"])
+            songs = [t["title"] for t in tracks if t["title"]] or songs
+            files = [t["file"] for t in tracks if t.get("file")]
+            if files:
+                path = os.path.dirname(files[0])
+        except Exception as e:  # noqa: BLE001
+            log.warning("Couldn't read the album's songs from Plex: %s", e)
+    into = C.map_library_path(path, roots)
+    if into and not os.path.normpath(into).startswith(tuple(os.path.normpath(r) for r in roots if r)):
+        into = None  # only ever write inside your music folder
+    if into:
+        on_disk = C.read_song_titles(into)
+        if on_disk:
+            songs = on_disk
+    return songs, into
+
+
+@routes.post("/api/complete")
+async def complete(request):
+    """Queue the songs you're missing from an album you only partly have."""
+    st = S(request)
+    b = await body(request)
+    album = b.get("album")
+    if not isinstance(album, dict) or "id" not in album:
+        return web.json_response({"error": "Which album?"}, status=400)
+    details = await _library_details(st)
+    rec = _find_record(details, str(b.get("artist", "")), str(b.get("title", "")), b.get("key"))
+    if rec is None:
+        return web.json_response({"error": "Couldn't find that album in your library any more."}, status=404)
+    songs, into = await asyncio.get_running_loop().run_in_executor(None, _songs_you_have, st, rec)
+    item = {k: v for k, v in album.items() if not k.startswith("_")}
+    item.update({"have": songs[:600], "into": into,
+                 "_label": f"{C.item_artist(album) or rec['artist']} — {album.get('title', '')} (missing songs)"})
+    n = st.queue([("album", item)])
+    return ok(added=n, have=len(songs), into=into)
+
+
+# ---------- duplicates (read-only report)
+@routes.get("/api/duplicates")
+async def duplicates(request):
+    st = S(request)
+    if not st.settings.get("library_kind"):
+        return web.json_response({"error": "Connect your library first (Settings → Your library)."}, status=400)
+    try:
+        details = await _library_details(st, fresh=request.query.get("fresh") == "1")
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"error": f"Couldn't read your library: {e}"}, status=400)
+    loop = asyncio.get_running_loop()
+    groups = await loop.run_in_executor(None, C.find_duplicates, details)
+    if st.settings.get("library_kind") == "plex":
+        plex = st.plex()
+        machine = st.lib_cache.get("machine")
+        if not machine:
+            try:
+                machine = st.lib_cache["machine"] = await loop.run_in_executor(None, plex.machine_id)
+            except Exception:  # noqa: BLE001
+                machine = None
+        for g in groups:
+            for c in g["copies"]:
+                if machine and c.get("key"):
+                    c["link"] = plex.web_link(machine, c["key"])
+    extra = sum(len(g["copies"]) - 1 for g in groups)
+    return web.json_response({"groups": groups, "albums": len(details), "extra": extra,
+                              "kind": st.settings.get("library_kind")})
+
+
+# ---------- health
+def _check(id_, name, state, text, hint=""):
+    return {"id": id_, "name": name, "state": state, "text": text, "hint": hint}
+
+
+async def _health_tidal(st: "State", deep: bool) -> list:
+    out = []
+    if not st.backend.has_creds():
+        return [_check("tidal", "Tidal account", "bad", "Not signed in.", "Settings → Log in to Tidal.")]
+    t = st.backend.config.file.tidal
+    country = getattr(t, "country_code", "") or ""
+    cool = C.tidal_cooling_down()
+    if cool:
+        out.append(_check("ratelimit", "Tidal rate limit", "warn",
+                          f"Tidal asked TideRip to slow down — pausing Tidal requests for {int(cool)}s more.",
+                          "Searching and suggestions use Deezer meanwhile; downloads wait and then carry on."))
+    else:
+        out.append(_check("ratelimit", "Tidal rate limit", "ok", "Not rate-limited."))
+    if not deep or cool:
+        out.insert(0, _check("tidal", "Tidal account", "ok", f"Signed in{f' ({country})' if country else ''}.",
+                             "Not tested live right now (rate-limited)." if cool else ""))
+        return out
+    try:
+        await asyncio.wait_for(st.backend.ensure_client(), 15)
+        await asyncio.wait_for(st.backend.search("artist", "Adele"), 15)
+        st.backend.persist_tokens()
+        out.insert(0, _check("tidal", "Tidal account", "ok",
+                             f"Signed in and working{f' — account country {country}' if country else ''}."))
+    except Exception as e:  # noqa: BLE001
+        out.insert(0, _check("tidal", "Tidal account", "bad", C.friendly_error(e),
+                             "If this keeps happening, sign out and back in (Settings)."))
+    return out
+
+
+async def _health_net() -> list:
+    import aiohttp
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+            async with s.get("https://am.i.mullvad.net/json") as r:
+                d = await r.json(content_type=None)
+    except Exception as e:  # noqa: BLE001
+        return [_check("vpn", "Internet / VPN", "bad", f"No internet from inside the container ({e.__class__.__name__}).",
+                       "If TideRip runs through the VPN container, check that the VPN is connected.")]
+    where = ", ".join(x for x in (d.get("city"), d.get("country")) if x)
+    if d.get("mullvad_exit_ip"):
+        return [_check("vpn", "Internet / VPN", "ok",
+                       f"Online through Mullvad ({d.get('mullvad_exit_ip_hostname') or where}) — {d.get('ip')}.")]
+    return [_check("vpn", "Internet / VPN", "warn", f"Online, but not through Mullvad — Tidal sees {d.get('ip')} ({where}).",
+                   "Fine if you don't use a VPN. Otherwise run TideRip through the gluetun container (see the guide).")]
+
+
+async def _health_deezer(st: "State") -> list:
+    try:
+        await asyncio.wait_for(st.deezer._get("/genre"), 12)
+        return [_check("deezer", "Deezer (backup catalogue)", "ok", "Reachable — used while Tidal is rate-limiting.")]
+    except Exception as e:  # noqa: BLE001
+        return [_check("deezer", "Deezer (backup catalogue)", "warn", f"Not reachable ({e}).",
+                       "Only matters while Tidal is rate-limiting.")]
+
+
+async def _health_library(st: "State") -> list:
+    kind = st.settings.get("library_kind", "")
+    if not kind:
+        return [_check("library", "Your library", "off", "Not connected.",
+                       "Settings → Your library (Plex, an export file or a music folder).")]
+    loop = asyncio.get_running_loop()
+    try:
+        if kind == "plex":
+            name = await loop.run_in_executor(None, st.plex().server_name)
+            where = f"Plex server “{name}”, read-only"
+        else:
+            path = st.settings.get("library_path", "")
+            if not os.path.exists(path):
+                return [_check("library", "Your library", "bad", f"{path} is missing.", "Connect it again in Settings.")]
+            where = "Plex export file" if kind == "csv" else f"music folder {path}"
+        details = await asyncio.wait_for(_library_details(st), 120)
+        songs = sum(int(r.get("tracks") or 0) for r in details)
+        return [_check("library", "Your library", "ok" if details else "warn",
+                       f"{where}: {len(details):,} albums{f', {songs:,} songs' if songs else ''}.",
+                       "" if details else "No albums found — check the library section / file.")]
+    except Exception as e:  # noqa: BLE001
+        return [_check("library", "Your library", "bad", str(e))]
+
+
+def _health_disk(st: "State") -> list:
+    import shutil
+    import tempfile
+    out = []
+    for id_, name, path, low in (("music", "Music folder", st.settings.get("folder") or MUSIC_DIR, 20),
+                                 ("config", "Config folder", C.APP_DIR, 1)):
+        try:
+            u = shutil.disk_usage(path)
+            free = u.free / 1e9
+            with tempfile.NamedTemporaryFile(dir=path, prefix=".tiderip-check-"):
+                pass
+            state = "bad" if free < low / 10 else "warn" if free < low else "ok"
+            out.append(_check(id_, name, state, f"{path} — writable, {free:,.1f} GB free of {u.total / 1e9:,.0f} GB.",
+                              "Running low on space." if state != "ok" else ""))
+        except FileNotFoundError:
+            out.append(_check(id_, name, "bad", f"{path} doesn't exist inside the container.",
+                              "Check the volume mapping in Unraid's Docker settings."))
+        except PermissionError:
+            out.append(_check(id_, name, "bad", f"{path} isn't writable.",
+                              "Check the folder's permissions (TideRip runs as nobody:users, 99:100)."))
+        except OSError as e:
+            out.append(_check(id_, name, "bad", f"{path}: {e}"))
+    if shutil.which("ffmpeg"):
+        out.append(_check("ffmpeg", "ffmpeg", "ok", "Installed."))
+    else:
+        out.append(_check("ffmpeg", "ffmpeg", "warn", "Not found.", "Only needed for converting audio."))
+    return out
+
+
+def _health_queue(st: "State") -> list:
+    jobs = list(st.jobs.values())
+    waiting = sum(1 for j in jobs if j.job.status == "Queued")
+    failed = [j for j in jobs if j.job.status.startswith(("Failed", "Done with"))]
+    cur = st.downloads.current
+    bits = [f"downloading “{cur.label}”" if cur else "nothing downloading", f"{waiting} waiting"]
+    if st.downloads.paused:
+        return [_check("queue", "Download queue", "warn", "Paused — " + ", ".join(bits) + ".", "Press ▶ Resume to carry on.")]
+    if failed:
+        return [_check("queue", "Download queue", "warn", ", ".join(bits).capitalize() +
+                       f"; {len(failed)} item(s) had errors.", "Open Downloads to see which songs failed.")]
+    return [_check("queue", "Download queue", "ok", ", ".join(bits).capitalize() + ".")]
+
+
+@routes.get("/api/health")
+async def health(request):
+    st = S(request)
+    deep = request.query.get("deep", "1") != "0"
+    parts = await asyncio.gather(_health_tidal(st, deep), _health_net(), _health_deezer(st), _health_library(st),
+                                 return_exceptions=True)
+    checks = []
+    for p in parts:
+        checks += p if isinstance(p, list) else [_check("x", "Check", "bad", str(p))]
+    checks += await asyncio.get_running_loop().run_in_executor(None, _health_disk, st)
+    checks += _health_queue(st)
+    errors = [e for e in list(st.log)[::-1] if "[ERROR]" in e["line"] or "[WARNING]" in e["line"]][:12]
+    return web.json_response({"checks": checks, "errors": errors, "version": __version__, "at": time.time(),
+                              "worst": max((("off", "ok", "warn", "bad").index(c["state"]) for c in checks), default=1)})
 
 
 @routes.get("/api/version")

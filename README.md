@@ -19,10 +19,18 @@ Docker, built on [streamrip](https://github.com/nathom/streamrip).
   watchdog for crashes and stalls, Tidal's rate limits are handled automatically, and region-locked songs are swapped
   for another version of the same recording.
 - **Per-song progress** on the Downloads page, plus a "now downloading" bar at the bottom.
+- **Pause and resume** the whole queue. The current album goes back to the front of the queue with its finished
+  songs kept, and the pause is remembered if the container restarts.
 - **For you:** album suggestions from artists similar to the ones in your library. They're ranked so every part of
   your taste is represented, and weighted by what you actually **play** in Plex. **New & Hot** lists recent releases
-  from your artists and similar ones.
+  from your artists and similar ones. Filter by **genre** and **decade**.
 - **Fill the gaps:** finds the albums by your artists that you don't have yet, with one click to download them.
+  - **Incomplete albums:** albums you only have some songs of ("7 of 12"). Only the missing songs download, into
+    the album's existing folder when TideRip can find it.
+  - **Duplicates:** albums that are in your library more than once, with track counts, formats, folders and
+    "Open in Plex" links. It's a report only; TideRip never deletes anything.
+- **Health page:** Tidal sign-in and rate limit, VPN, Deezer, your library, free disk space, the queue and recent
+  errors at a glance.
 - **Plex, read-only:** reads your library and play counts. It never changes anything on Plex.
 - **File naming** presets, including Plex/Jellyfin `Artist/Album (Year)/01 - Title`, with a live preview.
 

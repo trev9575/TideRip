@@ -16,6 +16,7 @@
       <a href="#/foryou" data-nav="foryou"><i><svg viewBox="0 0 24 24"><path d="M12 2l2.6 6.9L22 9.5l-5.6 4.7L18.2 22 12 17.8 5.8 22l1.8-7.8L2 9.5l7.4-.6z" fill="currentColor"/></svg></i>For you</a>
       <a href="#/gaps" data-nav="gaps"><i><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg></i>Fill the gaps</a>
       <a href="#/downloads" data-nav="downloads"><i><svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 20h16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></i>Downloads <b id="nav-count"></b></a>
+      <a href="#/health" data-nav="health"><i><svg viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 5 12 2.5-6h4" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></i>Health <b id="nav-health" class="hdot"></b></a>
       <a href="#/settings" data-nav="settings"><i><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></i>Settings</a>
     </nav>
     <div class="panel grow">
@@ -44,7 +45,7 @@
   </main>
   <footer id="now">
     <div class="now-l"><img id="now-img" alt=""><div><div id="now-title" class="b">Nothing downloading</div><div id="now-sub" class="muted small">Pick an album and press ⬇</div></div></div>
-    <div class="now-c"><div class="now-row"><button class="ghost" title="Stop the current download" onclick="stopCurrent()">■</button><span id="now-state" class="small b"></span></div>
+    <div class="now-c"><div class="now-row"><button class="ghost" id="now-pause" title="Pause all downloads" onclick="togglePause()">❚❚</button><button class="ghost" title="Stop the current download" onclick="stopCurrent()">■</button><span id="now-state" class="small b"></span></div>
       <div class="now-row"><span id="now-left" class="tiny muted"></span><div class="bar"><div id="now-bar"></div></div><span id="now-right" class="tiny muted"></span></div></div>
     <div class="now-r"><span id="status" class="small muted"></span><a href="#/downloads" class="ghost">☰ Queue</a></div>
   </footer>

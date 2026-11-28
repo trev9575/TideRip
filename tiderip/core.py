@@ -929,51 +929,89 @@ class Backend:
         return ordered
 
 
-def scan_library(folder: str, progress) -> dict:
-    """Return {artist: set(normalised album titles)} from tags (folder names as fallback)."""
+# ======================================================================================
+# Your library, album by album: {artist, title, tracks, year, genres, key, path, songs, plays, last, fmt}.
+# Everything else (owned checks, suggestions, incomplete albums, duplicates) is derived from this.
+# ======================================================================================
+_DISC_DIR = re.compile(r"^(cd|dis[ck]|disc ?\d|side)\s*[\da-z]?\d*$", re.I)
+_TRACKNO = re.compile(r"^\s*(\d{1,2}[-.])?\d{1,3}\s*[-._)]*\s*")
+
+
+def album_record(artist, title, **kw) -> dict:
+    rec = {"artist": artist or "", "title": title or "", "tracks": 0, "year": None, "genres": [], "key": None,
+           "path": None, "songs": [], "plays": 0, "last": 0, "fmt": ""}
+    rec.update(kw)
+    return rec
+
+
+def details_to_library(details: list) -> tuple[dict, dict]:
+    """({artist: set(normalised album titles)}, {artist: listening score}). The score is total plays, with
+    plays from albums you listened to in the last 60 days counting 1.5x."""
     lib: dict = defaultdict(set)
-    files = []
+    plays: dict = defaultdict(float)
+    recent = time.time() - 60 * 86400
+    for a in details:
+        if a["artist"] and a["title"]:
+            lib[a["artist"]].add(norm(a["title"]))
+            if a.get("plays"):
+                plays[a["artist"]] += a["plays"] * (1.5 if (a.get("last") or 0) >= recent else 1.0)
+    return dict(lib), dict(plays)
+
+
+def _song_from_filename(name: str) -> str:
+    base = os.path.splitext(name)[0]
+    return _TRACKNO.sub("", base, count=1).strip() or base
+
+
+def scan_library_details(folder: str, progress) -> list:
+    """One record per album folder, from tags (folder names as fallback). Disc folders (CD1, Disc 2) are
+    counted with their album."""
+    groups: dict = {}
+    n = 0
     for root, _dirs, names in os.walk(folder):
-        for n in names:
-            if os.path.splitext(n)[1].lower() in AUDIO_EXTS:
-                files.append(os.path.join(root, n))
-    seen_dirs: dict = {}
-    for i, path in enumerate(files, 1):
-        d = os.path.dirname(path)
-        # one representative file per folder is enough and much faster
-        if d in seen_dirs:
+        audio = sorted(x for x in names if os.path.splitext(x)[1].lower() in AUDIO_EXTS)
+        if not audio:
             continue
-        artist = album = None
+        album_dir = os.path.dirname(root) if _DISC_DIR.match(os.path.basename(root)) else root
+        artist = album = genre = year = None
         try:
-            f = mutagen.File(path, easy=True)
+            f = mutagen.File(os.path.join(root, audio[0]), easy=True)
             if f is not None and f.tags is not None:
                 tags = f.tags
                 artist = (tags.get("albumartist") or tags.get("artist") or [None])[0]
                 album = (tags.get("album") or [None])[0]
-        except Exception:
+                genre = (tags.get("genre") or [None])[0]
+                year = ((tags.get("date") or tags.get("originaldate") or [""])[0] or "")[:4] or None
+        except Exception:  # noqa: BLE001
             pass
-        if not album:
-            album = os.path.basename(d)
-        if not artist:
-            artist = os.path.basename(os.path.dirname(d))
-        seen_dirs[d] = True
-        if artist and album:
-            primary = re.split(r" feat\.? | ft\.? ", artist, flags=re.I)[0].strip()
-            lib[primary or artist].add(norm(album))
-        if i % 200 == 0:
-            progress(f"Scanning library… {i}/{len(files)} files", 0)
-    return dict(lib)
+        album = album or os.path.basename(album_dir)
+        artist = artist or os.path.basename(os.path.dirname(album_dir))
+        if not (artist and album):
+            continue
+        primary = re.split(r" feat\.? | ft\.? ", artist, flags=re.I)[0].strip() or artist
+        key = (album_dir, norm(primary), norm(album))
+        rec = groups.get(key)
+        if rec is None:
+            rec = groups[key] = album_record(primary, album, path=album_dir, year=year,
+                                             genres=[g.strip() for g in re.split(r"[;/,]", genre or "") if g.strip()],
+                                             fmt=os.path.splitext(audio[0])[1].lstrip(".").upper())
+        rec["tracks"] += len(audio)
+        rec["songs"] += [_song_from_filename(x) for x in audio]
+        n += len(audio)
+        if len(groups) % 100 == 0:
+            progress(f"Scanning library… {n} files", 0)
+    return list(groups.values())
 
 
-def load_library_csv(path: str, progress) -> dict:
+def load_csv_details(path: str, progress) -> list:
     """Read a Plex library export (ExportTools, Tautulli, etc.) or any CSV with artist/album columns.
 
     Plex ExportTools files are hierarchical: the artist and album columns are only filled on the
-    first row of each group, so the last-seen values are carried down.
+    first row of each group, so the last-seen values are carried down. Track rows are counted per album.
     """
     import csv
     csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
-    lib: dict = defaultdict(set)
+    recs: dict = {}
     with open(path, encoding="utf-8-sig", newline="", errors="replace") as fh:
         header = fh.readline()
         fh.seek(0)
@@ -983,22 +1021,41 @@ def load_library_csv(path: str, progress) -> dict:
 
         def col(*names):
             for n in names:
-                if n.casefold() in cols:
+                if n and n.casefold() in cols:
                     return cols[n.casefold()]
             return None
 
         if col("albums.title"):  # Plex ExportTools "Music" export, artist level
             c_type, c_title = col("type"), col("title")
             c_album, c_album_artist = col("albums.title"), col("albums.parentTitle")
-            artist = album = album_artist = None
+            c_akey, c_year, c_genre = col("albums.ratingKey"), col("albums.year"), col("albums.genres", "albums.genre")
+            c_song, c_loc = col("albums.tracks.title"), col("albums.tracks.locations")
+            c_tkey = col("albums.tracks.ratingKey")
+            c_codec, c_rate = col("albums.tracks.media.audioCodec"), col("albums.tracks.media.bitrate")
+            artist = None
+            rec = None
             for i, row in enumerate(reader, 1):
                 if row.get(c_title) and (not c_type or row.get(c_type) == "artist"):
                     artist = row[c_title]
                 if row.get(c_album):
-                    album = row[c_album]
                     album_artist = (row.get(c_album_artist) if c_album_artist else None) or artist
-                    if album_artist and album:
-                        lib[album_artist].add(norm(album))
+                    k = (row.get(c_akey) if c_akey else None) or f"{album_artist}|{row[c_album]}"
+                    rec = recs.get(k)
+                    if rec is None and album_artist:
+                        g = (row.get(c_genre) or "") if c_genre else ""
+                        rec = recs[k] = album_record(album_artist, row[c_album],
+                                                     year=((row.get(c_year) or "")[:4] or None) if c_year else None,
+                                                     key=(row.get(c_akey) or None) if c_akey else None,
+                                                     genres=[x.strip() for x in re.split(r"[;,]", g) if x.strip()])
+                if rec is not None and ((c_tkey and row.get(c_tkey)) or (c_song and row.get(c_song))):
+                    rec["tracks"] += 1
+                    if c_song and row.get(c_song):
+                        rec["songs"].append(row[c_song])
+                    if c_loc and row.get(c_loc) and not rec["path"]:
+                        rec["path"] = os.path.dirname(row[c_loc].split(";")[0].strip()) or None
+                    if not rec["fmt"] and c_codec and row.get(c_codec):
+                        rec["fmt"] = row[c_codec].upper() + (f" {row[c_rate]}k" if c_rate and row.get(c_rate)
+                                                              and row[c_codec].lower() not in ("flac", "alac") else "")
                 if i % 5000 == 0:
                     progress(f"Reading Plex export… {i} rows", 0)
         else:  # flat CSV: one row per track or album
@@ -1011,19 +1068,181 @@ def load_library_csv(path: str, progress) -> dict:
             if not c_artist or not c_album:
                 raise RuntimeError("Couldn't find artist and album columns in that file. Expected a Plex "
                                    "export, or a CSV with 'Artist' and 'Album' columns.")
+            c_song = col("track", "track title", "song", "name", "title" if c_album != col("title") else "")
+            c_year, c_genre = col("year", "album year", "date"), col("genre", "genres")
             for i, row in enumerate(reader, 1):
                 a, al = (row.get(c_artist) or "").strip(), (row.get(c_album) or "").strip()
                 if a and al:
-                    lib[a].add(norm(al))
+                    k = (norm(a), norm(al))
+                    rec = recs.get(k)
+                    if rec is None:
+                        rec = recs[k] = album_record(a, al, year=((row.get(c_year) or "")[:4] or None) if c_year else None,
+                                                     genres=[x.strip() for x in re.split(r"[;,/]", row.get(c_genre) or "")
+                                                             if x.strip()] if c_genre else [])
+                    if c_song and row.get(c_song):
+                        rec["tracks"] += 1
+                        rec["songs"].append(row[c_song])
                 if i % 5000 == 0:
                     progress(f"Reading file… {i} rows", 0)
-    return dict(lib)
+    return list(recs.values())
+
+
+def load_library_details(path: str, progress) -> list:
+    if os.path.isfile(path):
+        return load_csv_details(path, progress)
+    return scan_library_details(path, progress)
+
+
+def scan_library(folder: str, progress) -> dict:
+    return details_to_library(scan_library_details(folder, progress))[0]
+
+
+def load_library_csv(path: str, progress) -> dict:
+    return details_to_library(load_csv_details(path, progress))[0]
 
 
 def load_library(path: str, progress) -> dict:
-    if os.path.isfile(path):
-        return load_library_csv(path, progress)
-    return scan_library(path, progress)
+    return details_to_library(load_library_details(path, progress))[0]
+
+
+def same_song(a: str, b: str) -> bool:
+    """Song titles that are the same song ("STARS" vs a file named "01 ¥$ - STARS")."""
+    x, y = norm(a), norm(b)
+    if not x or not y:
+        return False
+    if x == y:
+        return True
+    short, long_ = (x, y) if len(x) <= len(y) else (y, x)
+    return len(short) >= 4 and long_.endswith(short)
+
+
+def read_song_titles(folder: str) -> list:
+    """Song titles from the tags of the audio files in one album folder (and its disc folders)."""
+    out = []
+    for root, _dirs, names in os.walk(folder):
+        if root != folder and not _DISC_DIR.match(os.path.basename(root)):
+            continue
+        for n in sorted(names):
+            if os.path.splitext(n)[1].lower() not in AUDIO_EXTS:
+                continue
+            title = None
+            try:
+                f = mutagen.File(os.path.join(root, n), easy=True)
+                if f is not None and f.tags is not None:
+                    title = (f.tags.get("title") or [None])[0]
+            except Exception:  # noqa: BLE001
+                pass
+            out.append(title or _song_from_filename(n))
+    return out
+
+
+def map_library_path(path: str | None, roots: list) -> str | None:
+    """A folder path as Plex sees it (/media/music/Artist - Album) -> the same folder inside this container,
+    found by trying its last 1-3 parts under each of the roots (your music folder)."""
+    if not path:
+        return None
+    if os.path.isdir(path):
+        return path
+    parts = [x for x in re.split(r"[\\/]", path) if x]
+    for root in roots:
+        if not root:
+            continue
+        for k in (1, 2, 3):
+            if len(parts) >= k:
+                cand = os.path.join(root, *parts[-k:])
+                if os.path.isdir(cand):
+                    return cand
+    return None
+
+
+def partial_albums(records: list, releases: list) -> list:
+    """Albums you only partly have: [(record, release, have, total)]. Compared with the closest edition -
+    the one with the fewest songs that is still more than you have; an edition with exactly your count
+    means the album is complete."""
+    out = []
+    fullest: dict = {}  # an album you have twice (a full copy and a 1-song copy) counts as its fullest copy
+    for rec in records:
+        n = norm(rec.get("title"))
+        if n and int(rec.get("tracks") or 0) > int(fullest.get(n, {}).get("tracks") or 0):
+            fullest[n] = rec
+    for n, rec in fullest.items():
+        have = int(rec.get("tracks") or 0)
+        if have <= 0:
+            continue
+        cands = [r for r in releases if norm(r.get("title")) == n] or \
+                [r for r in releases if same_title(n, norm(r.get("title")))]
+        counts = [(int(r.get("numberOfTracks") or 0), r) for r in cands]
+        counts = [(c, r) for c, r in counts if c > 0]
+        if not counts or any(c == have for c, _ in counts):
+            continue
+        bigger = sorted(((c, r) for c, r in counts if c > have), key=lambda x: (x[0], -(x[1].get("popularity") or 0)))
+        if not bigger:
+            continue  # you have more songs than any edition (a bonus-track version) - that's complete
+        total, rel = bigger[0]
+        out.append((rec, rel, have, total))
+    return out
+
+
+_DUP_SKIP = None
+
+
+def find_duplicates(details: list) -> list:
+    """Albums that are in your library more than once (same artist - or an alias of them - and the same
+    album, ignoring edition words like Deluxe / Remastered). Read-only: just a report."""
+    global _DUP_SKIP
+    if _DUP_SKIP is None:
+        _DUP_SKIP = {norm(x) for x in ("Various Artists", "Various", "Unknown Artist", "VA")}
+    by_title: dict = defaultdict(list)
+    for r in details:
+        t = norm(r.get("title"))
+        if t and r.get("artist"):
+            by_title[t].append(r)
+    titles_of: dict = defaultdict(set)
+    for r in details:
+        titles_of[norm(r.get("artist"))].add(norm(r.get("title")))
+
+    def words(name: str) -> list:
+        return [w for w in re.split(r"[^\w]+", name.casefold()) if w]
+
+    def related(ra: str, rb: str) -> bool:
+        a, b = norm(ra), norm(rb)
+        if a == b:
+            return True
+        if a in _DUP_SKIP or b in _DUP_SKIP:
+            return False
+        wa, wb = words(ra), words(rb)
+        short, long_ = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+        if short and long_[:len(short)] == short and len("".join(short)) >= 4:
+            return True  # "Kanye West" and "Kanye West & JAY-Z"
+        return len(titles_of[a] & titles_of[b]) >= 3  # "Ye" and "Kanye West" share several albums
+
+    groups = []
+    generic = _generic_titles()
+    for t, recs in by_title.items():
+        if len(recs) < 2:
+            continue
+        clusters: list = []
+        for r in recs:
+            na = norm(r["artist"])
+            for c in clusters:
+                if any(related(r["artist"], x["artist"]) for x in c):
+                    if na != norm(c[0]["artist"]) and t in generic:
+                        continue  # "Greatest Hits" by two different names isn't a duplicate
+                    c.append(r)
+                    break
+            else:
+                clusters.append([r])
+        for c in clusters:
+            if len(c) < 2:
+                continue
+            counts = {x.get("tracks") for x in c}
+            same = len(counts) == 1 and len({x.get("year") for x in c}) == 1
+            groups.append({"artist": c[0]["artist"], "title": c[0]["title"], "exact": same,
+                           "copies": [{k: x.get(k) for k in ("artist", "title", "tracks", "year", "key", "path", "fmt")}
+                                      for x in sorted(c, key=lambda x: -(x.get("tracks") or 0))]})
+    groups.sort(key=lambda g: (g["artist"].casefold(), g["title"].casefold()))
+    return groups
+
 
 # ======================================================================================
 # Plex (READ-ONLY). This class can only send GET requests: there is no code path that
@@ -1084,15 +1303,34 @@ class PlexReadOnly:
                            {"type": 9, "X-Plex-Container-Start": start, "X-Plex-Container-Size": size})
             items = mc.get("Metadata", []) or []
             for m in items:
-                out.append({"artist": m.get("parentTitle") or "", "title": m.get("title") or "",
-                            "year": m.get("year"), "tracks": m.get("leafCount"),
-                            "plays": int(m.get("viewCount") or 0), "last": int(m.get("lastViewedAt") or 0)})
+                out.append(album_record(m.get("parentTitle") or "", m.get("title") or "",
+                                        year=str(m["year"]) if m.get("year") else None,
+                                        tracks=int(m.get("leafCount") or 0), key=str(m.get("ratingKey") or "") or None,
+                                        genres=[g.get("tag") for g in (m.get("Genre") or []) if g.get("tag")],
+                                        plays=int(m.get("viewCount") or 0), last=int(m.get("lastViewedAt") or 0)))
             total = int(mc.get("totalSize", len(out)) or len(out))
             if progress:
                 progress(f"Reading Plex… {len(out)}/{total} albums", 0)
             start += size
             if not items or start >= total:
                 return out
+
+    def machine_id(self) -> str:
+        return self._get("/").get("machineIdentifier", "")
+
+    def album_tracks(self, key: str) -> list[dict]:
+        """One album's songs (read-only): [{title, no, disc, file}]."""
+        out = []
+        for m in self._get(f"/library/metadata/{int(key)}/children").get("Metadata", []) or []:
+            part = ((m.get("Media") or [{}])[0].get("Part") or [{}])[0]
+            out.append({"title": m.get("title") or "", "no": m.get("index"), "disc": m.get("parentIndex"),
+                        "file": part.get("file")})
+        return out
+
+    def web_link(self, machine: str, key: str) -> str:
+        import urllib.parse
+        return (f"{self.url}/web/index.html#!/server/{machine}/details?key="
+                + urllib.parse.quote(f"/library/metadata/{key}", safe=""))
 
     def library(self, section_key: str, progress=None) -> dict:
         return self.library_with_plays(section_key, progress)[0]
@@ -1115,14 +1353,7 @@ class PlexReadOnly:
     def library_with_plays(self, section_key: str, progress=None) -> tuple[dict, dict]:
         """({artist: set(album titles)}, {artist: listening score}). The score is total plays, with plays
         from albums you listened to in the last 60 days counting 1.5x."""
-        lib: dict = defaultdict(set)
-        plays: dict = defaultdict(float)
-        recent = time.time() - 60 * 86400
-        for a in self.albums(section_key, progress):
-            if a["artist"] and a["title"]:
-                lib[a["artist"]].add(norm(a["title"]))
-                plays[a["artist"]] += a["plays"] * (1.5 if a["last"] >= recent else 1.0)
-        return dict(lib), dict(plays)
+        return details_to_library(self.albums(section_key, progress))
 
 
 # ======================================================================================
@@ -1132,7 +1363,8 @@ _LIVE_RE = re.compile(r"\b(live|unplugged|in concert|on stage|at the [a-z]+ (?:h
 _COMP_RE = re.compile(r"\b(greatest hits|best of|the very best|collection|anthology|essentials?|hits)\b", re.I)
 
 
-async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_result, progress, cancel):
+async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_result, progress, cancel,
+                    details: dict | None = None):
     """For each artist: find them (Tidal, or Deezer while Tidal is rate-limiting), list their releases,
     report the ones you don't own."""
     cache_path = os.path.join(APP_DIR, "gaps_cache.json")
@@ -1190,9 +1422,14 @@ async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_r
             if cur is None or score > (bool(cur.get("explicit")), cur.get("popularity") or 0):
                 best[n] = r
         missing = sorted(best.values(), key=lambda r: r.get("releaseDate") or "", reverse=True)
+        partial = []
+        try:
+            partial = await _partials(cat, (details or {}).get(name, []), releases)
+        except Exception as e:  # noqa: BLE001
+            _LOG_QUEUE.put(f"[WARNING] Couldn't check song counts for {name}: {e}")
         done += 1
         on_result({"artist": name, "tidal": artist, "owned": len(owned), "missing": missing, "source": source,
-                   "status": "ok" if artist else "not found on Tidal or Deezer"})
+                   "partial": partial, "status": "ok" if artist else "not found on Tidal or Deezer"})
         progress(f"Checked {done}/{len(artists)} artists…", 100 * done / max(len(artists), 1))
 
     await asyncio.gather(*(one(a) for a in artists))
@@ -1203,6 +1440,28 @@ async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_r
     except OSError:
         pass
     progress("Stopped." if cancel.is_set() else f"Done — checked {done} artists{cat.source_note()}.", 100)
+
+
+async def _partials(cat: "Catalog", records: list, releases: list) -> list:
+    """Incomplete albums for one artist. Deezer's discography lists have no song counts, so those few
+    candidate editions are looked up one by one."""
+    if not records or not releases:
+        return []
+    titles = {norm(r.get("title")) for r in records if r.get("tracks")}
+    need = [r for r in releases if not r.get("numberOfTracks") and str(r.get("id", "")).startswith("dz:")
+            and any(norm(r.get("title")) == t or same_title(t, norm(r.get("title"))) for t in titles)]
+    for r in need[:12]:
+        try:
+            full = await cat.dz.get_album(r["id"])
+            r["numberOfTracks"] = full.get("numberOfTracks") or len(full.get("tracks") or [])
+        except Exception:  # noqa: BLE001
+            pass
+    out = []
+    for rec, rel, have, total in partial_albums(records, releases):
+        out.append({"title": rec["title"], "lib_artist": rec["artist"], "year": rec.get("year"), "have": have,
+                    "total": total, "key": rec.get("key"), "path": rec.get("path"), "album": rel})
+    out.sort(key=lambda x: (x["have"] / x["total"], x["total"]), reverse=True)
+    return out
 
 
 # ======================================================================================
@@ -1308,8 +1567,8 @@ def _patch_media(OUT: dict, UNAV: set, ALBUM_OF: dict, send):
     def wrap_resolve(orig, album_track: bool):
         async def resolve(self):
             tid = str(self.id)
-            if OUT.get(tid, ("",))[0] == "ok":
-                return None  # finished in an earlier pass / process
+            if OUT.get(tid, ("",))[0] in ("ok", "have"):
+                return None  # finished in an earlier pass / process, or already in your library
             if self.db.downloaded(tid):
                 OUT[tid] = ("skipped",)
                 send("t_state", tid, "skipped")
@@ -1459,15 +1718,37 @@ async def _child_run(job: dict, opts: dict, send):
         except Exception as e:  # noqa: BLE001  (never let this stop a download)
             send("log", "WARNING", f"Couldn't apply 'main artist only' naming: {e}")
 
+    data = job.get("data") or {}
+    have_songs = [x for x in (data.get("have") or []) if isinstance(x, str)]
+    into = data.get("into") if isinstance(data.get("into"), str) else None
+    if into and os.path.isdir(into) and job["media_type"] == "album":
+        # "complete this album": the missing songs go into the folder the album is already in
+        try:
+            from streamrip.media import album as sr_album
+            sr_album.PendingAlbum._album_folder = lambda self, parent, meta, _p=into: _p
+            send("log", "INFO", f"Saving the missing songs into {into}")
+        except Exception as e:  # noqa: BLE001
+            send("log", "WARNING", f"Couldn't use the existing album folder: {e}")
+
     orig_gm = sr_tidal.TidalClient.get_metadata
 
     async def get_metadata(self, item_id, media_type):
         r = await orig_gm(self, item_id, media_type)
         if media_type == "album" and isinstance(r, dict):
+            tracks = r.get("tracks", [])
             send("tracklist", str(item_id), r.get("title", ""), [
                 (str(t.get("id")), t.get("volumeNumber") or 1, t.get("trackNumber") or 0,
                  t.get("title", "") + (f" ({t['version']})" if t.get("version") else ""))
-                for t in r.get("tracks", [])])
+                for t in tracks])
+            if have_songs:
+                left = list(have_songs)
+                for t in tracks:
+                    tid = str(t.get("id"))
+                    hit = next((x for x in left if same_song(t.get("title", ""), x)), None)
+                    if hit is not None and OUT.get(tid, ("",))[0] != "ok":
+                        left.remove(hit)
+                        OUT[tid] = ("have",)
+                        send("t_state", tid, "have")
         return r
 
     sr_tidal.TidalClient.get_metadata = get_metadata
@@ -1630,7 +1911,7 @@ async def _child_run(job: dict, opts: dict, send):
         send("log", "ERROR", f"Gave up on '{title}': {why}")
     hb.cancel()
     send("done", {
-        "ok": len(ids("ok")), "skipped": len(ids("skipped")), "failed": failed,
+        "ok": len(ids("ok")), "skipped": len(ids("skipped")), "failed": failed, "have": len(ids("have")),
         "unavailable": len(ids("unavailable")), "swapped": swapped, "recovered": recovered,
     })
 
@@ -1646,11 +1927,15 @@ def summary_status(sm: dict) -> str:
         notes.append(f"{unav} not available on Tidal")
     if skipped:
         notes.append(f"{skipped} already downloaded")
+    if sm.get("have"):
+        notes.append(f"{sm['have']} already in your library")
     if ok == 0 and not sm.get("swapped"):
         if failed:
             return f"Failed: {failed[0][1]}"
         if unav and not skipped:
             return "Unavailable on Tidal in your region"
+        if sm.get("have") and not skipped:
+            return "Skipped (you already have every song)"
         return "Skipped (already downloaded)"
     head = f"Done with {len(failed)} error(s)" if failed else "Done"
     head += f" — {ok + sm.get('swapped', 0)} track(s)"
@@ -1660,17 +1945,42 @@ def summary_status(sm: dict) -> str:
 class DownloadManager:
     """Runs queued jobs one at a time, each in a fresh process, and relays its events to the UI."""
 
-    def __init__(self, ui: "UiBridge"):
+    def __init__(self, ui: "UiBridge", paused: bool = False):
+        import collections
         self.ui = ui
-        self.q: "queue.Queue" = queue.Queue()
+        self._items: "collections.deque" = collections.deque()
+        self._cv = threading.Condition()
+        self.paused = paused
+        self._pausing = False
         self.proc = None
         self.current: DownloadJob | None = None
         self._cancel = False
         self.stopping = False
         threading.Thread(target=self._loop, daemon=True).start()
 
-    def submit(self, job: DownloadJob, opts: dict):
-        self.q.put((job, opts))
+    def submit(self, job: DownloadJob, opts: dict, front: bool = False):
+        with self._cv:
+            (self._items.appendleft if front else self._items.append)((job, opts))
+            self._cv.notify_all()
+
+    def waiting(self) -> int:
+        with self._cv:
+            return sum(1 for j, _ in self._items if j.status != "Removed")
+
+    def pause(self):
+        """Stop after putting the current download back at the front of the queue (finished songs are kept)."""
+        with self._cv:
+            self.paused = True
+            busy = self.current is not None
+            if busy:
+                self._pausing = True
+        if busy:
+            self.cancel_current()
+
+    def resume(self):
+        with self._cv:
+            self.paused = False
+            self._cv.notify_all()
 
     def cancel_current(self):
         self._cancel = True
@@ -1685,9 +1995,13 @@ class DownloadManager:
     def _loop(self):
         ctx = mp.get_context("spawn")
         while True:
-            job, opts = self.q.get()
-            if job.status == "Removed":
-                continue
+            with self._cv:
+                while self.paused or not self._items:
+                    self._cv.wait()
+                job, opts = self._items.popleft()
+                if job.status == "Removed":
+                    continue
+                self.current, self._cancel, self._pausing = job, False, False
             try:
                 self._run_job(ctx, job, opts)
             except Exception as e:  # noqa: BLE001  (never let the queue thread die)
@@ -1697,7 +2011,7 @@ class DownloadManager:
                 self.current, self.proc = None, None
 
     def _run_job(self, ctx, job: DownloadJob, opts: dict):
-        self.current, self._cancel = job, False
+        self.current = job
         self.ui.post("job_status", job.row, "Downloading…")
         done_ids: set = set(job.done_ids)
         summary = None
@@ -1706,9 +2020,13 @@ class DownloadManager:
             q = ctx.Queue()
             payload = {"media_type": job.media_type, "item_id": job.item_id, "data": job.data,
                        "done_ids": sorted(done_ids)}
+            if self._cancel:
+                break
             p = ctx.Process(target=_child_entry, args=(payload, opts, q), daemon=True)
             self.proc = p
             p.start()
+            if self._cancel:  # stopped/paused while it was starting
+                p.terminate()
             last = time.time()
             while True:
                 try:
@@ -1761,6 +2079,11 @@ class DownloadManager:
                 time.sleep(3 * (attempt + 1))
         if self._cancel and self.stopping:
             return  # app shutting down: leave the job as it was so it resumes on the next start
+        if self._cancel and self._pausing:
+            self._pausing = False
+            self.ui.post("job_status", job.row, "Queued")
+            self.submit(job, opts, front=True)
+            return
         if self._cancel:
             status = "Cancelled"
         elif summary:
@@ -1861,7 +2184,7 @@ class Deezer:
                 "artist": {"id": f"dz:{art.get('id')}", "name": art.get("name", "")},
                 "numberOfTracks": a.get("nb_tracks"), "duration": a.get("duration"),
                 "explicit": bool(a.get("explicit_lyrics")), "upc": a.get("upc"), "source": "deezer",
-                "popularity": fans_to_popularity(a.get("fans"))}
+                "popularity": fans_to_popularity(a.get("fans")), "genre_id": a.get("genre_id")}
 
     @classmethod
     def track(cls, t: dict, album: dict | None = None, index: int = 0) -> dict:
@@ -1903,6 +2226,97 @@ class Deezer:
     async def close(self):
         if self._session and not self._session.closed:
             await self._session.close()
+
+
+# Deezer's genre names, shortened for filter chips
+_GENRE_SHORT = {"Rap/Hip Hop": "Hip-hop", "Films/Games": "Soundtracks", "Latin Music": "Latin", "Soul & Funk": "Soul & Funk",
+                "Electro": "Electronic", "Dance": "Dance", "Alternative": "Alternative", "R&B": "R&B",
+                "Asian Music": "Asian", "African Music": "African", "Brazilian Music": "Brazilian",
+                "Indian Music": "Indian", "Kids": "Kids", "Folk": "Folk"}
+
+
+async def add_genres(dz: "Deezer", items: list, progress=None, budget: float = 150.0) -> int:
+    """Give each suggestion {"album": {...}} a "genre", from Deezer's catalogue (the album's own genre, or the
+    artist's usual one). Cached for 30 days in genres.json. Returns how many got one."""
+    path = os.path.join(APP_DIR, "genres.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except Exception:  # noqa: BLE001
+        cache = {}
+    names = cache.setdefault("names", {})
+    arts = cache.setdefault("artists", {})
+    t_end = time.time() + budget
+    if not names:
+        try:
+            d = await dz._get("/genre")
+            for g in d.get("data", []):
+                if g.get("id"):
+                    names[str(g["id"])] = _GENRE_SHORT.get(g.get("name", ""), g.get("name", ""))
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def artist_info(album: dict) -> dict | None:
+        name = (album.get("artist") or {}).get("name") or item_artist(album)
+        k = norm(name)
+        hit = arts.get(k)
+        if hit and time.time() - hit.get("t", 0) < 30 * 86400:
+            return hit
+        if time.time() > t_end:
+            return None
+        try:
+            aid = str((album.get("artist") or {}).get("id") or "")
+            if not aid.startswith("dz:"):
+                d = await dz._get("/search/artist", {"q": name, "limit": 10})
+                raw = next((a for a in d.get("data", []) if norm(a.get("name")) == k), None)
+                aid = f"dz:{raw['id']}" if raw else ""
+            info = {"t": time.time(), "main": None, "albums": {}}
+            if aid:
+                d = await dz._get(f"/artist/{aid[3:]}/albums", {"limit": 300})
+                counts: Counter = Counter()
+                for a in d.get("data", []):
+                    g = a.get("genre_id")
+                    if g and int(g) > 0:
+                        info["albums"][norm(a.get("title"))] = str(g)
+                        counts[str(g)] += 1
+                info["main"] = counts.most_common(1)[0][0] if counts else None
+        except Exception:  # noqa: BLE001
+            return None
+        arts[k] = info
+        return info
+
+    sem = asyncio.Semaphore(4)
+    done = got = 0
+    by_artist: dict = defaultdict(list)
+    for it in items:
+        a = it.get("album") or {}
+        by_artist[norm((a.get("artist") or {}).get("name") or item_artist(a))].append(it)
+
+    async def one(group):
+        nonlocal done, got
+        async with sem:
+            a0 = group[0]["album"]
+            info = await artist_info(a0)
+        for it in group:
+            a = it["album"]
+            g = str(a.get("genre_id") or "") if a.get("genre_id") and int(a.get("genre_id") or 0) > 0 else None
+            if not g and info:
+                g = info["albums"].get(norm(a.get("title"))) or info.get("main")
+            it["genre"] = names.get(g) if g else None
+            got += bool(it["genre"])
+        done += 1
+        if progress and done % 10 == 0:
+            progress(f"Sorting suggestions by genre… {done}/{len(by_artist)} artists", 100)
+
+    await asyncio.gather(*(one(g) for g in by_artist.values()))
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return got
 
 
 def tidal_cooling_down() -> float:

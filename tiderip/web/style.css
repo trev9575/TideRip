@@ -204,3 +204,24 @@ body.login { display: grid; place-items: center; background: linear-gradient(#1f
 .note { background: #a238ff1f; border-left: 3px solid #a238ff; border-radius: 6px; padding: 10px 14px; margin: 10px 0 4px; color: #e6d4ff; }
 .card .s.have { color: #7fbf9a; }
 .chip.miss.on { background: var(--accent); color: #000; }
+
+/* genre / decade filters */
+.facets { display: flex; flex-direction: column; gap: 8px; margin: -4px 0 14px; }
+.facets .chips { align-items: center; }
+.facets .cap { width: 58px; margin: 0; }
+.facets .chip { padding: 4px 12px; font-size: 12.5px; }
+.facets .chip .dim { font-weight: 400; margin-left: 2px; }
+.badge.part { background: #7aa7ff22; color: #9bbcff; margin-left: 4px; }
+.box.dup { padding: 12px 16px; margin-bottom: 10px; }
+#now-pause.on { color: var(--warn); }
+
+/* health */
+.hdot { width: 9px; height: 9px; border-radius: 50%; margin-left: auto; display: inline-block; }
+.hdot.h-ok { background: var(--ok); } .hdot.h-warn { background: var(--warn); } .hdot.h-bad { background: var(--err); }
+.hgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+.hcard { display: flex; gap: 12px; background: var(--card); border-radius: var(--r); padding: 14px 16px; border-left: 3px solid var(--dim); min-width: 0; }
+.hcard .small { overflow-wrap: anywhere; }
+.hic { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; font-size: 14px; background: #333; color: var(--muted); }
+.hcard.h-ok { border-left-color: var(--ok); } .hcard.h-ok .hic { background: #2bd46a22; color: var(--ok); }
+.hcard.h-warn { border-left-color: var(--warn); } .hcard.h-warn .hic { background: #f0b45a22; color: var(--warn); }
+.hcard.h-bad { border-left-color: var(--err); } .hcard.h-bad .hic { background: #f26b6b22; color: var(--err); }
