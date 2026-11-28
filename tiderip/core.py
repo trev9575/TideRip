@@ -692,72 +692,60 @@ class Backend:
         else:
             seed_weight = {a: 1.0 + math.log(len(t)) for a, t in seeds}  # 1 album -> 1.0, 30 albums -> 4.4
         sem = asyncio.Semaphore(4)
+        cat = Catalog(self, getattr(self, "deezer", None))
 
-        # 1) resolve each seed artist to a Tidal id ------------------------------------------------
-        async def find_artist(name):
-            async with sem:
-                try:
-                    items = await self.search("artist", name)
-                except Exception:  # noqa: BLE001
-                    return None
-            for it in items[:10]:
-                if norm(it.get("name")) == norm(name):
-                    return it
-            first = re.split(r",|;| feat\.? | ft\.? ", name, flags=re.I)[0].strip()
-            if first and first != name:
-                return await find_artist(first)
-            return None  # only exact (normalised) names - a wrong match poisons everything downstream
+        def akey(artist: dict) -> str:
+            return "n:" + norm(artist.get("name"))
 
+        # 1) find each of your artists (Tidal, or Deezer while Tidal is rate-limiting) ---------------------
         async def find_seed(name):
-            return name, await find_artist(name)
+            async with sem:
+                return name, await cat.find_artist(name)
 
-        progress("Matching your artists on Tidal…", 0)
-        seed_hits = []  # (library name, tidal artist)
+        progress("Matching your artists…", 0)
+        seed_hits = []  # (library name, artist)
         tasks = [find_seed(n) for n, _ in seeds]
         for i, coro in enumerate(asyncio.as_completed(tasks), 1):
             name, r = await coro
             if r:
                 seed_hits.append((name, r))
-            progress(f"Matching your artists on Tidal… {i}/{len(tasks)}", 25 * i / max(len(tasks), 1))
+            progress(f"Matching your artists… {i}/{len(tasks)}", 25 * i / max(len(tasks), 1))
 
         # 2) similar artists, weighted by rank in each list and by how much of that seed you own ---------
-        affinity: dict = defaultdict(lambda: defaultdict(float))  # artist id -> seed name -> score
+        affinity: dict = defaultdict(lambda: defaultdict(float))  # artist key -> seed name -> score
         info: dict = {}
-        rank_in: dict = defaultdict(dict)  # seed -> artist id -> rank
+        rank_in: dict = defaultdict(dict)  # seed -> artist key -> rank
 
         async def get_similar(name, seed):
             async with sem:
-                try:
-                    resp = await self.api(f"artists/{seed['id']}/similar")
-                    return name, seed, resp.get("items", [])
-                except Exception:  # noqa: BLE001
-                    return name, seed, []
+                return name, seed, await cat.similar(seed)
 
         tasks = [get_similar(n, s) for n, s in seed_hits]
         for i, coro in enumerate(asyncio.as_completed(tasks), 1):
             name, seed, items = await coro
             for rank, a in enumerate(items[:25]):
-                aid = a.get("id")
-                if aid is None:
+                if not a.get("name"):
                     continue
                 if not include_own_artists and norm(a.get("name")) in owned_artists:
                     continue
-                affinity[aid][name] += seed_weight[name] / (1.0 + 0.15 * rank)
-                rank_in[name][aid] = rank
-                info[aid] = a
+                k = akey(a)
+                affinity[k][name] += seed_weight[name] / (1.0 + 0.15 * rank)
+                rank_in[name].setdefault(k, rank)
+                info.setdefault(k, a)
             progress(f"Finding similar artists… {i}/{len(tasks)}", 25 + 25 * i / max(len(tasks), 1))
 
         if include_own_artists:
             for name, s in seed_hits:
-                affinity[s["id"]][name] += seed_weight[name] * 0.8
-                rank_in[name][s["id"]] = 0
-                info[s["id"]] = s
+                k = akey(s)
+                affinity[k][name] += seed_weight[name] * 0.8
+                rank_in[name][k] = 0
+                info.setdefault(k, s)
 
-        def total_aff(aid):
-            return sum(affinity[aid].values())
+        def total_aff(k):
+            return sum(affinity[k].values())
 
-        def primary_seed(aid):
-            return max(affinity[aid].items(), key=lambda kv: kv[1])[0]
+        def primary_seed(k):
+            return max(affinity[k].items(), key=lambda kv: kv[1])[0]
 
         # choose which similar artists to look at: every seed's closest few first (fair share),
         # then fill up by overall match - never by popularity.
@@ -765,32 +753,24 @@ class Backend:
         if seed_hits and affinity:
             per_seed = max(2, math.ceil(max_similar / len(seed_hits)))
             for name, _ in seed_hits:
-                for aid in sorted(rank_in[name], key=rank_in[name].get)[:per_seed]:
-                    if aid not in chosen:
-                        chosen.append(aid)
-            for aid in sorted(affinity, key=total_aff, reverse=True):
+                for k in sorted(rank_in[name], key=rank_in[name].get)[:per_seed]:
+                    if k not in chosen:
+                        chosen.append(k)
+            for k in sorted(affinity, key=total_aff, reverse=True):
                 if len(chosen) >= max_similar + len(seed_hits):
                     break
-                if aid not in chosen:
-                    chosen.append(aid)
+                if k not in chosen:
+                    chosen.append(k)
 
         # 3) albums of those artists -------------------------------------------------------------------
-        async def get_albums(aid):
+        async def get_albums(k):
             async with sem:
-                out = []
-                try:
-                    out += (await self.api(f"artists/{aid}/albums")).get("items", [])
-                    if include_eps:
-                        out += (await self.api(f"artists/{aid}/albums",
-                                               {"filter": "EPSANDSINGLES"})).get("items", [])
-                except Exception:  # noqa: BLE001
-                    pass
-                return aid, out
+                return k, await cat.albums(info[k], include_eps)
 
         cand: dict = {}      # key -> Suggestion (For you)
         new_hot: dict = {}   # key -> Suggestion (New & Hot)
 
-        def add(store, alb, aid, reasons, artist_fallback):
+        def add(store, alb, k, reasons, artist_fallback):
             artist_name = item_artist(alb) or artist_fallback
             key = (norm(artist_name), norm(alb.get("title")))
             if not key[1] or is_owned(artist_name, key[1]):
@@ -799,47 +779,40 @@ class Backend:
             cur = store.get(key)
             if cur is None or pop > cur.popularity:
                 sug = Suggestion(alb, pop, set(reasons) | (cur.because if cur else set()))
-                sug.artist_id = aid
+                sug.artist_id = k
                 store[key] = sug
             else:
                 cur.because |= set(reasons)
 
-        tasks = [get_albums(a) for a in chosen]
+        tasks = [get_albums(k) for k in chosen]
         for i, coro in enumerate(asyncio.as_completed(tasks), 1):
-            aid, albums = await coro
-            seeds_of = sorted(affinity[aid], key=affinity[aid].get, reverse=True)
+            k, albums = await coro
+            seeds_of = sorted(affinity[k], key=affinity[k].get, reverse=True)
             for alb in albums:
-                add(cand, alb, aid, seeds_of, info[aid].get("name", ""))
+                add(cand, alb, k, seeds_of, info[k].get("name", ""))
                 if is_new(alb):
-                    add(new_hot, alb, aid, {f"Similar to {s}" for s in seeds_of[:3]}, info[aid].get("name", ""))
+                    add(new_hot, alb, k, {f"Similar to {x}" for x in seeds_of[:3]}, info[k].get("name", ""))
             progress(f"Collecting albums… {i}/{len(tasks)}", 50 + 35 * i / max(len(tasks), 1))
 
         # 4) New & Hot from your own artists ------------------------------------------------------------
         async def get_recent(name, seed):
             async with sem:
-                out = []
-                try:
-                    out += (await self.api(f"artists/{seed['id']}/albums")).get("items", [])
-                    if new_singles:
-                        out += (await self.api(f"artists/{seed['id']}/albums",
-                                               {"filter": "EPSANDSINGLES"})).get("items", [])
-                except Exception:  # noqa: BLE001
-                    pass
-                return name, seed, [a for a in out if is_new(a)]
+                return name, seed, [a for a in await cat.albums(seed, new_singles) if is_new(a)]
 
         tasks = [get_recent(n, s) for n, s in seed_hits]
         for i, coro in enumerate(asyncio.as_completed(tasks), 1):
             name, seed, albums = await coro
             for alb in albums:
-                add(new_hot, alb, seed["id"], {f"New from {name} (in your library)"}, seed.get("name", ""))
+                add(new_hot, alb, akey(seed), {f"New from {name} (in your library)"}, seed.get("name", ""))
             progress(f"Checking new releases… {i}/{len(tasks)}", 85 + 15 * i / max(len(tasks), 1))
 
-        own_ids = {s["id"] for _, s in seed_hits}
+        own_ids = {akey(s) for _, s in seed_hits}
         out = self._rank(list(cand.values()), affinity, own_ids, primary_seed, seed_weight, per_artist=3)
         hot = self._rank(list(new_hot.values()), affinity, own_ids, primary_seed, seed_weight, per_artist=2,
                          own_boost=True)
+        await cat.close()
         progress(f"Found {len(out)} suggestions and {len(hot)} new releases "
-                 f"from {len(seed_hits)} of your artists.", 100)
+                 f"from {len(seed_hits)} of your artists{cat.source_note()}.", 100)
         return out, hot
 
     @staticmethod
@@ -1089,27 +1062,17 @@ _COMP_RE = re.compile(r"\b(greatest hits|best of|the very best|collection|anthol
 
 
 async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_result, progress, cancel):
-    """For each artist: match on Tidal, list their releases, report the ones you don't own."""
+    """For each artist: find them (Tidal, or Deezer while Tidal is rate-limiting), list their releases,
+    report the ones you don't own."""
     cache_path = os.path.join(APP_DIR, "gaps_cache.json")
     try:
         with open(cache_path, encoding="utf-8") as f:
             cache = json.load(f)
     except Exception:  # noqa: BLE001
         cache = {}
+    cat = Catalog(backend, getattr(backend, "deezer", None))
     sem = asyncio.Semaphore(3)
     done = 0
-
-    async def match(name):
-        items = await backend.search("artist", name)
-        for it in items[:10]:
-            if norm(it.get("name")) == norm(name):
-                return it
-        first = re.split(r",|;| feat\.? | ft\.? | & ", name, flags=re.I)[0].strip()
-        if first and first != name:
-            for it in (await backend.search("artist", first))[:10]:
-                if norm(it.get("name")) == norm(first):
-                    return it
-        return None
 
     async def one(name):
         nonlocal done
@@ -1121,21 +1084,19 @@ async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_r
             if cancel.is_set():
                 return
             try:
-                if hit and time.time() - hit.get("ts", 0) < 3 * 86400:
-                    tidal, releases = hit["artist"], hit["albums"]
+                fresh = hit and time.time() - hit.get("ts", 0) < (3 * 86400 if hit.get("source") != "deezer" else 3600)
+                if fresh:
+                    artist, releases, source = hit["artist"], hit["albums"], hit.get("source", "tidal")
                 else:
-                    tidal = await match(name)
-                    releases = []
-                    if tidal:
-                        releases = (await backend.api(f"artists/{tidal['id']}/albums")).get("items", [])
-                        if opts["eps"]:
-                            releases += (await backend.api(f"artists/{tidal['id']}/albums",
-                                                           {"filter": "EPSANDSINGLES"})).get("items", [])
+                    artist = await cat.find_artist(name)
+                    releases = await cat.albums(artist, opts["eps"]) if artist else []
+                    source = "deezer" if artist and str(artist.get("id", "")).startswith("dz:") else "tidal"
                     keep = ("id", "title", "type", "releaseDate", "cover", "numberOfTracks", "popularity",
-                            "explicit", "audioQuality", "artist", "version")
+                            "explicit", "audioQuality", "artist", "version", "upc", "source")
                     releases = [{k: r.get(k) for k in keep} for r in releases]
-                    tidal = {k: tidal.get(k) for k in ("id", "name", "picture")} if tidal else None
-                    cache[key] = {"ts": time.time(), "artist": tidal, "albums": releases}
+                    artist = {k: artist.get(k) for k in ("id", "name", "picture")} if artist else None
+                    if artist:
+                        cache[key] = {"ts": time.time(), "artist": artist, "albums": releases, "source": source}
             except Exception as e:  # noqa: BLE001
                 done += 1
                 on_result({"artist": name, "status": f"error: {friendly_error(e)}", "missing": [], "owned": 0})
@@ -1157,23 +1118,26 @@ async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_r
                 best[n] = r
         missing = sorted(best.values(), key=lambda r: r.get("releaseDate") or "", reverse=True)
         done += 1
-        on_result({"artist": name, "tidal": tidal, "owned": len(owned), "missing": missing,
-                   "status": "ok" if tidal else "not found on Tidal"})
+        on_result({"artist": name, "tidal": artist, "owned": len(owned), "missing": missing, "source": source,
+                   "status": "ok" if artist else "not found on Tidal or Deezer"})
         progress(f"Checked {done}/{len(artists)} artists…", 100 * done / max(len(artists), 1))
 
     await asyncio.gather(*(one(a) for a in artists))
+    await cat.close()
     try:
         with open(cache_path, "w", encoding="utf-8") as f:
             json.dump(cache, f)
     except OSError:
         pass
-    progress("Stopped." if cancel.is_set() else f"Done — checked {done} artists.", 100)
+    progress("Stopped." if cancel.is_set() else f"Done — checked {done} artists{cat.source_note()}.", 100)
 
 
 # ======================================================================================
 # File naming (writes streamrip's own [filepaths] settings, so the CLI uses them too)
 # ======================================================================================
 NAMING_PRESETS = [
+    ("Album folders right in your music folder  (Artist - Album (Year) › 01 - Title)",
+     "{albumartist} - {title} ({year})", "{tracknumber:02} - {title}{explicit}"),
     ("Plex / Jellyfin  (Artist › Album (Year) › 01 - Title)",
      "{albumartist}/{title} ({year})", "{tracknumber:02} - {title}{explicit}"),
     ("Artist › Album › 01. Title",
@@ -1399,6 +1363,28 @@ async def _child_run(job: dict, opts: dict, send):
     lg.propagate = False
     sr_progress._p = _ChildProgress(send)
     _patch_media(OUT, UNAV, ALBUM_OF, send)
+
+    if opts.get("main_artist_only", True):
+        # streamrip joins every listed artist ("Ni'jah, Childish Gambino, KIRBY") into the album artist, which
+        # ends up in folder names and the ALBUMARTIST tag. Use Tidal's main artist for the release instead.
+        try:
+            from streamrip.metadata import album as md_album
+
+            for fname in ("from_tidal", "from_tidal_playlist_track_resp"):
+                orig_fn = getattr(md_album.AlbumMetadata, fname, None)
+                if orig_fn is None:
+                    continue
+
+                def _wrapped(cls, resp, _orig=orig_fn.__func__):
+                    meta = _orig(cls, resp)
+                    main = ((resp or {}).get("artist") or {}).get("name") if isinstance(resp, dict) else None
+                    if meta is not None and main:
+                        meta.albumartist = main
+                    return meta
+
+                setattr(md_album.AlbumMetadata, fname, classmethod(_wrapped))
+        except Exception as e:  # noqa: BLE001  (never let this stop a download)
+            send("log", "WARNING", f"Couldn't apply 'main artist only' naming: {e}")
 
     orig_gm = sr_tidal.TidalClient.get_metadata
 
@@ -1730,6 +1716,16 @@ def friendly_error(e: Exception) -> str:
 DEEZER_API = os.environ.get("TIDERIP_DEEZER_API", "https://api.deezer.com").rstrip("/")
 
 
+def fans_to_popularity(fans) -> int:
+    """Deezer has fan counts, Tidal has a 0-100 popularity. Map fans onto roughly the same scale."""
+    import math
+    try:
+        f = float(fans or 0)
+    except (TypeError, ValueError):
+        return 0
+    return int(max(0, min(100, round(15 * math.log10(f + 1)))))  # 100 fans ~30, 10k ~60, 1M ~90
+
+
 class Deezer:
     def __init__(self):
         self._session: aiohttp.ClientSession | None = None
@@ -1776,7 +1772,7 @@ class Deezer:
     @classmethod
     def artist(cls, a: dict) -> dict:
         return {"id": f"dz:{a.get('id')}", "name": a.get("name", ""), "picture": a.get("picture_big") or a.get("picture_medium"),
-                "source": "deezer", "fans": a.get("nb_fan")}
+                "source": "deezer", "fans": a.get("nb_fan"), "popularity": fans_to_popularity(a.get("nb_fan"))}
 
     @classmethod
     def album(cls, a: dict, artist: dict | None = None) -> dict:
@@ -1785,7 +1781,8 @@ class Deezer:
                 "releaseDate": a.get("release_date") or "", "cover": a.get("cover_big") or a.get("cover_medium"),
                 "artist": {"id": f"dz:{art.get('id')}", "name": art.get("name", "")},
                 "numberOfTracks": a.get("nb_tracks"), "duration": a.get("duration"),
-                "explicit": bool(a.get("explicit_lyrics")), "upc": a.get("upc"), "source": "deezer"}
+                "explicit": bool(a.get("explicit_lyrics")), "upc": a.get("upc"), "source": "deezer",
+                "popularity": fans_to_popularity(a.get("fans"))}
 
     @classmethod
     def track(cls, t: dict, album: dict | None = None, index: int = 0) -> dict:
@@ -1866,3 +1863,113 @@ async def tidal_match(backend: "Backend", media_type: str, data: dict) -> tuple[
         if best_score >= 100:
             break
     return (str(best["id"]), how) if best and best_score >= 60 else (None, "")
+
+
+# ======================================================================================
+# Catalog: artist / similar-artist / album lookups for For you, New & Hot and Fill the gaps.
+# Uses Tidal while it's available and switches to Deezer whenever Tidal is rate-limiting
+# (or slow), so those pages keep working. Deezer items carry "dz:" ids and are matched to
+# Tidal when they download.
+# ======================================================================================
+_FAIL = object()
+
+
+class Catalog:
+    def __init__(self, backend: "Backend", deezer: Deezer | None = None):
+        self.b = backend
+        self.dz = deezer or Deezer()
+        self._own_dz = deezer is None
+        self.used: set = set()
+        self._dz_artists: dict = {}
+
+    async def close(self):
+        if self._own_dz:
+            await self.dz.close()
+
+    async def _tidal(self, fn, timeout: float = 25.0):
+        if tidal_cooling_down() > 0 or not self.b.has_creds():
+            return _FAIL
+        try:
+            r = await asyncio.wait_for(fn(), timeout)
+        except Exception:  # noqa: BLE001  (429 turned into a timeout, network trouble, ...)
+            return _FAIL
+        self.used.add("tidal")
+        return r
+
+    async def _deezer_artist(self, name: str) -> dict | None:
+        k = norm(name)
+        if k in self._dz_artists:
+            return self._dz_artists[k]
+        hit = None
+        try:
+            d = await self.dz._get("/search/artist", {"q": name, "limit": 10})
+            raw = next((a for a in d.get("data", []) if norm(a.get("name")) == k), None)
+            hit = Deezer.artist(raw) if raw else None
+        except Exception:  # noqa: BLE001
+            hit = None
+        self._dz_artists[k] = hit
+        return hit
+
+    async def find_artist(self, name: str) -> dict | None:
+        """Exact (normalised) name match only - a wrong match poisons everything downstream."""
+        for candidate in dict.fromkeys([name, re.split(r",|;| feat\.? | ft\.? ", name, flags=re.I)[0].strip()]):
+            if not candidate:
+                continue
+            r = await self._tidal(lambda c=candidate: self.b.search("artist", c))
+            if r is not _FAIL:
+                hit = next((it for it in r[:10] if norm(it.get("name")) == norm(candidate)), None)
+            else:
+                self.used.add("deezer")
+                hit = await self._deezer_artist(candidate)
+            if hit:
+                return hit
+        return None
+
+    async def _as_deezer(self, artist: dict) -> dict | None:
+        if str(artist.get("id", "")).startswith("dz:"):
+            return artist
+        self.used.add("deezer")
+        return await self._deezer_artist(artist.get("name", ""))
+
+    async def similar(self, artist: dict) -> list[dict]:
+        if not str(artist.get("id", "")).startswith("dz:"):
+            r = await self._tidal(lambda: self.b.api(f"artists/{artist['id']}/similar"))
+            if r is not _FAIL:
+                return r.get("items", [])
+        dz = await self._as_deezer(artist)
+        if not dz:
+            return []
+        try:
+            d = await self.dz._get(f"/artist/{str(dz['id'])[3:]}/related", {"limit": 25})
+            return [Deezer.artist(a) for a in d.get("data", [])]
+        except Exception:  # noqa: BLE001
+            return []
+
+    async def albums(self, artist: dict, eps: bool) -> list[dict]:
+        if not str(artist.get("id", "")).startswith("dz:"):
+            async def tidal():
+                out = (await self.b.api(f"artists/{artist['id']}/albums")).get("items", [])
+                if eps:
+                    out += (await self.b.api(f"artists/{artist['id']}/albums",
+                                             {"filter": "EPSANDSINGLES"})).get("items", [])
+                return out
+            r = await self._tidal(tidal, timeout=40)
+            if r is not _FAIL:
+                return r
+        dz = await self._as_deezer(artist)
+        if not dz:
+            return []
+        try:
+            num = str(dz["id"])[3:]
+            d = await self.dz._get(f"/artist/{num}/albums", {"limit": 300})
+            out = [Deezer.album(a, {"id": num, "name": dz.get("name", "")}) for a in d.get("data", [])]
+        except Exception:  # noqa: BLE001
+            return []
+        return [a for a in out if (a["type"] == "ALBUM" or (eps and a["type"] in ("EP", "SINGLE")))]
+
+    def source_note(self) -> str:
+        if "deezer" in self.used and "tidal" in self.used:
+            return " (Tidal was rate-limiting, so part of this came from Deezer)"
+        if "deezer" in self.used:
+            return " (from Deezer — Tidal was rate-limiting)"
+        return ""

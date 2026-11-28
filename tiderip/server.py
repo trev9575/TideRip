@@ -279,6 +279,8 @@ class State:
         self.backend.find_alternates = self.settings.get("find_alternates", True)
         self.downloads = C.DownloadManager(self.ui)
         self.deezer = C.Deezer()
+        self.backend.deezer = self.deezer      # suggestions / Fill the gaps fall back to Deezer too
+        self.page_cache: dict = {}             # Tidal artist/album pages, kept for a day
         self.jobs: dict[str, JobView] = {}
         self._job_n = 0
         self._dirty: set = set()
@@ -389,7 +391,8 @@ class State:
         s = self.settings
         return {"folder": s.get("folder") or MUSIC_DIR, "quality": int(s.get("quality", 3)),
                 "skip_history": bool(s.get("skip_history", True)), "source_subdirs": bool(s.get("source_subdirs", False)),
-                "find_alternates": bool(s.get("find_alternates", True))}
+                "find_alternates": bool(s.get("find_alternates", True)),
+                "main_artist_only": bool(s.get("main_artist_only", True))}
 
     def queue(self, items: list) -> int:
         if not self.backend.has_creds():
@@ -475,7 +478,7 @@ async def state(request):
                                             "use_plays", "plex_url", "plex_section_title", "plex_name", "library_kind",
                                             "library_path", "seeds", "similar", "inc_eps", "inc_own", "new_days",
                                             "new_singles", "gaps_top", "gaps_eps", "gaps_live", "gaps_comp",
-                                            "search_source")},
+                                            "search_source", "main_artist_only")},
         "plex_token_set": bool(st.settings.get("plex_token")), "music_dir": MUSIC_DIR,
         "library": st.library_desc(),
         "naming": {"folder": fp.folder_format, "track": fp.track_format, "ascii": fp.restrict_characters,
@@ -602,26 +605,52 @@ async def search(request):
     return web.json_response({**d, "source": "deezer", "note": note})
 
 
+async def _tidal_page(st: "State", kind: str, i: str, fetch):
+    """Serve a Tidal artist/album page: from cache, live, or - while Tidal is rate-limiting - a quick 429
+    so the browser can show the same page from Deezer instead of waiting."""
+    key = (kind, i)
+    hit = st.page_cache.get(key)
+    if hit and time.time() - hit[0] < 86400:
+        return web.json_response(hit[1])
+    limited = {"error": f"Tidal is rate-limiting right now (about {C.tidal_cooling_down():.0f}s left).",
+               "rate_limited": True}
+    if C.tidal_cooling_down() > 0:
+        return web.json_response(hit[1]) if hit else web.json_response(limited, status=429)
+    try:
+        data = await asyncio.wait_for(fetch(), 25)
+    except Exception as e:  # noqa: BLE001
+        if hit:
+            return web.json_response(hit[1])
+        if C.tidal_cooling_down() > 0 or isinstance(e, asyncio.TimeoutError):
+            return web.json_response(limited, status=429)
+        return _api_error(e)
+    st.page_cache[key] = (time.time(), data)
+    if len(st.page_cache) > 500:
+        for k in sorted(st.page_cache, key=lambda k: st.page_cache[k][0])[:100]:
+            st.page_cache.pop(k, None)
+    return web.json_response(data)
+
+
 @routes.get("/api/artist/{id}")
 async def artist(request):
     st, i = S(request), request.match_info["id"]
-    try:
-        if i.startswith("dz:"):
+    if i.startswith("dz:"):
+        try:
             return web.json_response(await st.deezer.get_artist(i))
-        return web.json_response(await st.backend.artist(i))
-    except Exception as e:  # noqa: BLE001
-        return _api_error(e)
+        except Exception as e:  # noqa: BLE001
+            return _api_error(e)
+    return await _tidal_page(st, "artist", i, lambda: st.backend.artist(i))
 
 
 @routes.get("/api/album/{id}")
 async def album(request):
     st, i = S(request), request.match_info["id"]
-    try:
-        if i.startswith("dz:"):
+    if i.startswith("dz:"):
+        try:
             return web.json_response(await st.deezer.get_album(i))
-        return web.json_response(await st.backend.album(i))
-    except Exception as e:  # noqa: BLE001
-        return _api_error(e)
+        except Exception as e:  # noqa: BLE001
+            return _api_error(e)
+    return await _tidal_page(st, "album", i, lambda: st.backend.album(i))
 
 
 @routes.get("/api/netcheck")
@@ -732,7 +761,7 @@ async def settings(request):
     allowed = {"folder": str, "quality": int, "skip_history": bool, "source_subdirs": bool, "find_alternates": bool,
                "use_plays": bool, "seeds": int, "similar": int, "inc_eps": bool, "inc_own": bool, "new_days": int,
                "new_singles": bool, "gaps_top": int, "gaps_eps": bool, "gaps_live": bool, "gaps_comp": bool,
-               "search_source": str}
+               "search_source": str, "main_artist_only": bool}
     for k, typ in allowed.items():
         if k in b:
             try:

@@ -33,7 +33,9 @@ async function api(path, opts = {}) {
   try { d = await r.json(); } catch { /* not json */ }
   if (!r.ok) {
     if (r.status === 401) location.href = '/login';
-    throw new Error(d?.error || (await r.text().catch(() => '')) || r.statusText);
+    const err = new Error(d?.error || (await r.text().catch(() => '')) || r.statusText);
+    err.status = r.status; err.data = d;
+    throw err;
   }
   return d;
 }
@@ -88,8 +90,8 @@ async function route() {
   $('#main').scrollTop = 0;
   try {
     if (page === 'search') return pageSearch(params.get('q') || '');
-    if (page === 'artist') return pageArtist(parts[1]);
-    if (page === 'album') return pageAlbum(parts[1], params.get('t'));
+    if (page === 'artist') return pageArtist(parts[1], params);
+    if (page === 'album') return pageAlbum(parts[1], params.get('t'), params);
     if (page === 'foryou') return pageForYou();
     if (page === 'gaps') return pageGaps();
     if (page === 'downloads') return pageDownloads();
@@ -181,9 +183,10 @@ document.addEventListener('keydown', (e) => {
 
 function openItem(type, data) {
   if (!data) return;
-  if (type === 'artist') go(`#/artist/${data.id}`);
-  else if (type === 'album') go(`#/album/${data.id}`);
-  else if (type === 'track' && data.album?.id) go(`#/album/${data.album.id}?t=${data.id}`);
+  const enc = encodeURIComponent;
+  if (type === 'artist') go(`#/artist/${data.id}?n=${enc(data.name || '')}`);
+  else if (type === 'album') go(`#/album/${data.id}?n=${enc(data.title || '')}&a=${enc(artistOf(data))}`);
+  else if (type === 'track' && data.album?.id) go(`#/album/${data.album.id}?t=${data.id}&n=${enc(data.album.title || '')}&a=${enc(artistOf(data))}`);
 }
 function showMenu(x, y, items) {
   const [t, d] = items[0] || [];
@@ -260,9 +263,30 @@ async function pageSearch(q) {
 }
 
 // ------------------------------------------------------------------ artist & album pages
-async function pageArtist(id) {
+// While Tidal is rate-limiting, open the same artist/album from Deezer instead of waiting.
+const normName = (s) => String(s || '').toLowerCase().normalize('NFKD').replace(/\(.*?\)|\[.*?\]/g, '').replace(/[^a-z0-9]/g, '');
+async function deezerInstead(kind, params) {
+  const n = params?.get('n'), a = params?.get('a') || '';
+  if (!n) return null;
+  const r = await api(`/api/search?q=${encodeURIComponent(kind === 'artist' ? n : `${a} ${n}`)}&source=deezer`);
+  const list = kind === 'artist' ? r.artists : r.albums;
+  const hit = list.find((x) => normName(kind === 'artist' ? x.name : x.title) === normName(n) && (kind === 'artist' || !a || normName(artistOf(x)).startsWith(normName(a).slice(0, 6))))
+    || list.find((x) => normName(kind === 'artist' ? x.name : x.title) === normName(n));
+  return hit ? hit.id : null;
+}
+async function rateLimited(kind, e, params) {
+  if (e.status !== 429) return false;
+  const dz = await deezerInstead(kind, params).catch(() => null);
+  if (!dz) { fail(new Error(`${e.message} Couldn't find this ${kind} on Deezer either — try again in a moment.`)); return true; }
+  toast(`Tidal is rate-limiting — showing this ${kind} from Deezer. Anything you queue downloads when Tidal is ready.`, 'skipped');
+  history.replaceState(null, '', `#/${kind}/${dz}`);
+  route();
+  return true;
+}
+
+async function pageArtist(id, params) {
   let a = S.cache.artist[id];
-  if (!a) { loading(); try { a = S.cache.artist[id] = await api(`/api/artist/${id}`); } catch (e) { return fail(e); } }
+  if (!a) { loading(); try { a = S.cache.artist[id] = await api(`/api/artist/${id}`); } catch (e) { if (await rateLimited('artist', e, params)) return; return fail(e); } }
   const seen = new Set();
   const rel = (a.albums || []).filter((x) => !seen.has(x.id) && seen.add(x.id)).sort((x, y) => (y.releaseDate || '').localeCompare(x.releaseDate || ''));
   const nAlb = rel.filter((x) => (x.type || 'ALBUM').toUpperCase() === 'ALBUM').length;
@@ -315,16 +339,16 @@ async function pageArtist(id) {
   if (S.st.library.kind && !isDz(a)) loadOwned().then((okk) => okk && render());
 }
 
-async function pageAlbum(id, highlight) {
+async function pageAlbum(id, highlight, params) {
   let a = S.cache.album[id];
-  if (!a) { loading(); try { a = S.cache.album[id] = await api(`/api/album/${id}`); } catch (e) { return fail(e); } }
+  if (!a) { loading(); try { a = S.cache.album[id] = await api(`/api/album/${id}`); } catch (e) { if (await rateLimited('album', e, params)) return; return fail(e); } }
   const tracks = a.tracks || [];
   const bad = tracks.filter((t) => t.streamReady === false || t.allowStreaming === false).length;
   const k = keep('album', a);
   const typ = (a.type || 'ALBUM').toUpperCase() === 'EP' ? 'EP' : (a.type || 'Album')[0] + (a.type || 'album').slice(1).toLowerCase();
   main(`<div class="hero" style="--tint:#3d3d3d"><img src="${img(a.cover, 640)}" alt="">
       <div><div class="kind">${esc(typ)}${srcBadge(a)}</div><div class="title${(a.title || '').length > 26 ? ' long' : ''}">${esc(a.title)}</div>
-      <div class="meta"><a href="#/artist/${a.artist?.id || ''}">${esc(artistOf(a))}</a> • ${yearOf(a)} • ${a.numberOfTracks || tracks.length} songs, ${longDur(a.duration)}${bad ? ` • <span class="warn">${bad} unavailable in your region</span>` : ''}</div></div></div>
+      <div class="meta"><a href="#/artist/${a.artist?.id || ''}?n=${encodeURIComponent(a.artist?.name || '')}">${esc(artistOf(a))}</a> • ${yearOf(a)} • ${a.numberOfTracks || tracks.length} songs, ${longDur(a.duration)}${bad ? ` • <span class="warn">${bad} unavailable in your region</span>` : ''}</div></div></div>
     <div class="actions"><button class="pill primary" onclick="download([REG.get('${k}')])">⬇ Download album</button>${selButton('sel-trk')}
       <span class="dim small">Double-click a song (or hover ⬇) to download just that one</span>
       <span class="grow"></span>${isDz(a) ? `<span class="dim small">Found on Deezer — matched to Tidal by barcode when it downloads</span>`
@@ -455,7 +479,7 @@ function gapsRenderArtists() {
   el.innerHTML = rows.map((a) => {
     const r = S.gaps.results[a.artist];
     let b = '<span class="badge">not checked</span>';
-    if (r) b = r.status !== 'ok' ? `<span class="badge">${r.status.includes('not found') ? 'not on Tidal' : 'error'}</span>`
+    if (r) b = r.status !== 'ok' ? `<span class="badge">${r.status.includes('not found') ? 'not found' : 'error'}</span>`
       : (gapVisible(r).length ? `<span class="badge miss">${gapVisible(r).length} missing</span>` : '<span class="badge ok">✓ complete</span>');
     const k = keep('gapartist', a.artist);
     return `<div class="li${S.gaps.sel.has(a.artist) ? ' sel' : ''}" data-k="${k}" data-artist="${esc(a.artist)}"><span class="nm">${esc(a.artist)}</span><span class="dim small">${a.owned}</span>${b}</div>`;
@@ -584,7 +608,8 @@ function pageSettings() {
       <label>Preset</label><select id="npreset"><option value="">Custom</option>${n.presets.map((p, i) => `<option value="${i}">${esc(p.name)}</option>`).join('')}</select>
       <label>Folder pattern</label><div><input id="nfolder" value="${esc(n.folder)}" style="width:100%"><div style="margin-top:6px">${n.folder_keys.map((k) => `<button class="tagbtn" data-ins="nfolder" data-tag="{${k}}">${k}</button>`).join('')}</div></div>
       <label>File name pattern</label><div><input id="ntrack" value="${esc(n.track)}" style="width:100%"><div style="margin-top:6px">${n.track_keys.map((k) => `<button class="tagbtn" data-ins="ntrack" data-tag="${k === 'tracknumber' ? '{tracknumber:02}' : `{${k}}`}">${k}</button>`).join('')}</div></div>
-      <label>Options</label><div><label class="check"><input type="checkbox" id="ndisc" ${n.disc ? 'checked' : ''}> Multi-disc albums in “Disc 1”, “Disc 2” folders</label>
+      <label>Options</label><div><label class="check"><input type="checkbox" id="nmain" ${s.main_artist_only !== false ? 'checked' : ''}> Main artist only — e.g. “Childish Gambino”, not “Ni'jah, Childish Gambino, KIRBY” (folder names and the album-artist tag)</label>
+        <label class="check"><input type="checkbox" id="ndisc" ${n.disc ? 'checked' : ''}> Multi-disc albums in “Disc 1”, “Disc 2” folders</label>
         <label class="check"><input type="checkbox" id="nsingles" ${n.singles ? 'checked' : ''}> Give single songs their own album folder</label>
         <label class="check"><input type="checkbox" id="nascii" ${n.ascii ? 'checked' : ''}> Plain English letters only</label></div>
       <label>Preview</label><div class="mono" id="nprev"></div>
@@ -616,6 +641,7 @@ function pageSettings() {
   $$('[data-ins]').forEach((b) => (b.onclick = () => { const inp = $('#' + b.dataset.ins); const p = inp.selectionStart ?? inp.value.length; inp.value = inp.value.slice(0, p) + b.dataset.tag + inp.value.slice(p); inp.focus(); prev(); }));
   $('#nsave').onclick = async () => {
     try { await api('/api/naming', { method: 'POST', body: { folder: $('#nfolder').value, track: $('#ntrack').value, disc: $('#ndisc').checked, singles: $('#nsingles').checked, ascii: $('#nascii').checked } });
+      await saveSetting('main_artist_only', $('#nmain').checked);
       Object.assign(S.st.naming, { folder: $('#nfolder').value, track: $('#ntrack').value }); toast('File naming saved'); } catch (e) { fail(e); }
   };
   prev();
