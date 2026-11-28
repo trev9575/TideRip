@@ -410,6 +410,12 @@ async function pageForYou() {
   $('#shide').onchange = (e) => { S.shide = e.target.checked; renderSuggest(); };
   if (S.suggest.running) { $('#sbtn').disabled = true; $('#sbtn').textContent = 'Working…'; }
   renderSuggest();
+  // always re-checked against your library right now (albums you've added since drop out)
+  try {
+    const fresh = await api('/api/suggest');
+    S.suggest = { ...fresh, running: fresh.running || S.suggest.running };
+    renderSuggest();
+  } catch { /* keep what we have */ }
 }
 function renderSuggest() {
   const el = $('#slist');

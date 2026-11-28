@@ -503,7 +503,8 @@ def ok(data=None, **kw):
 
 
 def suggestion_dict(s: C.Suggestion) -> dict:
-    return {"album": s.album, "popularity": s.popularity, "because": sorted(s.because), "match": s.match}
+    return {"album": s.album, "popularity": s.popularity, "because": sorted(s.because), "match": s.match,
+            "disco": s.disco}
 
 
 @routes.get("/")
@@ -548,8 +549,7 @@ async def state(request):
         "jobs": [jv.to_dict() for jv in st.jobs.values()],
         "current": st.downloads.current.row if st.downloads.current else None,
         "log": list(st.log)[-200:],
-        "suggest": {"running": st.suggest_running, "at": st.suggest.get("at", 0),
-                    "for_you": st.suggest.get("for_you", []), "new_hot": st.suggest.get("new_hot", [])},
+        "suggest": {"running": st.suggest_running, "at": st.suggest.get("at", 0), "for_you": [], "new_hot": []},
         "gaps": {"running": st.gaps_running, "results": st.gaps_results,
                  "artists": [{"artist": a, "owned": len(t)} for a, t in st.gaps_lib.items()]},
         "queued": [list(k) for k in st.queued_keys],
@@ -964,6 +964,24 @@ async def library_folder(request):
 
 
 # ---------- suggestions
+async def _fresh_suggestions(st: "State") -> dict:
+    """Saved suggestions minus anything that is in your library now (re-checked every time they're shown)."""
+    data = st.suggest
+    try:
+        index = await _library_index(st)
+    except Exception:  # noqa: BLE001
+        index = None
+    loop = asyncio.get_running_loop()
+    fy, nh = await asyncio.gather(loop.run_in_executor(None, C.drop_owned, index, list(data.get("for_you", []))),
+                                  loop.run_in_executor(None, C.drop_owned, index, list(data.get("new_hot", []))))
+    return {"running": st.suggest_running, "at": data.get("at", 0), "for_you": fy, "new_hot": nh}
+
+
+@routes.get("/api/suggest")
+async def suggest_get(request):
+    return web.json_response(await _fresh_suggestions(S(request)))
+
+
 @routes.post("/api/suggest")
 async def suggest(request):
     st = S(request)
@@ -1001,7 +1019,8 @@ async def suggest(request):
             st.suggest = {"for_you": [suggestion_dict(x) for x in out], "new_hot": [suggestion_dict(x) for x in hot],
                           "at": time.time()}
             st._save_json("suggestions.json", st.suggest)
-            st.bus.publish("suggest_done", st.suggest)
+            st.suggest_running = False
+            st.bus.publish("suggest_done", await _fresh_suggestions(st))
         except Exception as e:  # noqa: BLE001
             st.bus.publish("suggest_failed", {"error": C.friendly_error(e) if not isinstance(e, RuntimeError) else str(e)})
         finally:

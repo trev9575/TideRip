@@ -432,6 +432,7 @@ class Suggestion:
     pop_pct: float = 0.0
     match: int = 0
     score: float = 0.0
+    disco: list = field(default_factory=list)  # the artist's whole discography (titles), for ownership re-checks
 
 
 class Backend:
@@ -822,11 +823,18 @@ class Backend:
             else:
                 cur.because |= set(reasons)
 
+        disco: dict = {}
+
         tasks = [get_albums(k) for k in chosen]
         for i, coro in enumerate(asyncio.as_completed(tasks), 1):
             k, albums = await coro
             seeds_of = sorted(affinity[k], key=affinity[k].get, reverse=True)
+            disco[k] = [a.get("title") for a in albums if a.get("title")]
+            # ownership is judged against the artist's WHOLE discography (finds renamed artists like "Ye")
+            have = index.owned_ids(info[k].get("name", ""), albums)
             for alb in albums:
+                if str(alb.get("id")) in have:
+                    continue
                 add(cand, alb, k, seeds_of, info[k].get("name", ""))
                 if is_new(alb):
                     add(new_hot, alb, k, {f"Similar to {x}" for x in seeds_of[:3]}, info[k].get("name", ""))
@@ -835,15 +843,21 @@ class Backend:
         # 4) New & Hot from your own artists ------------------------------------------------------------
         async def get_recent(name, seed):
             async with sem:
-                return name, seed, [a for a in await cat.albums(seed, new_singles) if is_new(a)]
+                return name, seed, await cat.albums(seed, new_singles)
 
         tasks = [get_recent(n, s) for n, s in seed_hits]
         for i, coro in enumerate(asyncio.as_completed(tasks), 1):
             name, seed, albums = await coro
+            k = akey(seed)
+            disco.setdefault(k, [a.get("title") for a in albums if a.get("title")])
+            have = index.owned_ids(name, albums) | index.owned_ids(seed.get("name", ""), albums)
             for alb in albums:
-                add(new_hot, alb, akey(seed), {f"New from {name} (in your library)"}, seed.get("name", ""))
+                if is_new(alb) and str(alb.get("id")) not in have:
+                    add(new_hot, alb, k, {f"New from {name} (in your library)"}, seed.get("name", ""))
             progress(f"Checking new releases… {i}/{len(tasks)}", 85 + 15 * i / max(len(tasks), 1))
 
+        for sug in list(cand.values()) + list(new_hot.values()):
+            sug.disco = disco.get(sug.artist_id, [])
         own_ids = {akey(s) for _, s in seed_hits}
         out = self._rank(list(cand.values()), affinity, own_ids, primary_seed, seed_weight, per_artist=3,
                          balance=balance)
@@ -2159,6 +2173,28 @@ class OwnedIndex:
                 continue
             credited = {norm((r.get("artist") or {}).get("name"))} | {norm(a.get("name")) for a in (r.get("artists") or [])}
             credited.discard("")
-            if holders & credited or (len(n) >= 8 and n not in generic):
+            exact = n in self.by_title  # the very same title (not just a prefix) is in your library
+            if holders & credited or (n not in generic and (len(n) >= 8 or (exact and len(n) >= 4))):
                 out.add(str(r.get("id")))
         return out
+
+
+def drop_owned(index: "OwnedIndex", items: list[dict]) -> list[dict]:
+    """Re-check saved suggestions against the library *now*. Items are {"album": {...}, "disco": [titles]}.
+    Each artist is judged against their whole discography, so renamed artists are still recognised."""
+    if index is None or not items:
+        return items
+    groups: dict = defaultdict(list)
+    for it in items:
+        groups[norm(item_artist(it.get("album") or {}))].append(it)
+    keep_ids: set = set()
+    for _, group in groups.items():
+        name = item_artist(group[0]["album"])
+        titles = {t for it in group for t in (it.get("disco") or [])}
+        releases = [{"id": f"d{n}", "title": t} for n, t in enumerate(sorted(titles))]
+        releases += [it["album"] for it in group]
+        owned = index.owned_ids(name, releases)
+        for it in group:
+            if str(it["album"].get("id")) not in owned:
+                keep_ids.add(id(it))
+    return [it for it in items if id(it) in keep_ids]
