@@ -291,6 +291,7 @@ class State:
         self.gaps_cancel = asyncio.Event()
         self.gaps_running = False
         self.login_task = None
+        self.lib_cache: dict = {}
 
     # ---------- persistence helpers
     @staticmethod
@@ -639,6 +640,41 @@ async def netcheck(request):
                                            "If you use the VPN container, check that it's connected."}, status=502)
 
 
+def _lib_key(st: "State"):
+    s = st.settings
+    return (s.get("library_kind"), s.get("library_path"), s.get("plex_url"), s.get("plex_section"))
+
+
+@routes.post("/api/owned")
+async def owned(request):
+    """Which of these releases by an artist are already in your library? (library cached for 15 minutes)"""
+    st = S(request)
+    b = await body(request)
+    if not st.settings.get("library_kind"):
+        return web.json_response({"available": False})
+    c = st.lib_cache
+    if c.get("key") != _lib_key(st) or time.time() - c.get("t", 0) > 900:
+        try:
+            lib, _ = await asyncio.get_running_loop().run_in_executor(None, lambda: st.read_library(lambda *a: None))
+        except Exception as e:  # noqa: BLE001
+            return web.json_response({"error": f"Couldn't read your library: {e}"}, status=400)
+        c.update({"key": _lib_key(st), "lib": lib, "t": time.time()})
+    an = C.norm(b.get("artist", ""))
+    owned_titles: set = set()
+    for a, t in c["lib"].items():
+        n = C.norm(a)
+        if n == an or (len(an) > 3 and len(n) > 3 and (an in n or n in an)):
+            owned_titles |= t
+
+    def have(title):
+        n = C.norm(title)
+        return bool(n) and (n in owned_titles or any(len(o) > 5 and (n.startswith(o) or o.startswith(n))
+                                                     for o in owned_titles))
+
+    ids = [str(x.get("id")) for x in b.get("albums", []) if have(x.get("title", ""))]
+    return web.json_response({"available": True, "owned": ids, "any": bool(owned_titles)})
+
+
 @routes.get("/api/tidal-status")
 async def tidal_status(request):
     return web.json_response({"cooldown": C.tidal_cooling_down()})
@@ -768,6 +804,7 @@ async def plex_save(request):
         st.settings["plex_token"] = b["token"].strip()
     st.save_settings()
     st.gaps_lib = {}
+    st.lib_cache.clear()
     return ok(library=st.library_desc())
 
 
@@ -803,6 +840,7 @@ async def library_folder(request):
     st.settings.update({"library_kind": "folder", "library_path": path})
     st.save_settings()
     st.gaps_lib = {}
+    st.lib_cache.clear()
     return ok(library=st.library_desc())
 
 

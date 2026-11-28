@@ -267,11 +267,32 @@ async function pageArtist(id) {
   const rel = (a.albums || []).filter((x) => !seen.has(x.id) && seen.add(x.id)).sort((x, y) => (y.releaseDate || '').localeCompare(x.releaseDate || ''));
   const nAlb = rel.filter((x) => (x.type || 'ALBUM').toUpperCase() === 'ALBUM').length;
   const k = keep('artist', a);
-  const render = (flt) => {
-    const list = rel.filter((x) => { const t = (x.type || 'ALBUM').toUpperCase(); return flt === 'All' || (flt === 'Albums' ? t === 'ALBUM' : t !== 'ALBUM'); });
-    $('#disco').innerHTML = list.map((x) => card('album', x, x.title, `${yearOf(x)} • ${(x.type || 'Album')[0] + (x.type || 'album').slice(1).toLowerCase()}`, img(x.cover))).join('') || '<div class="muted">Nothing here.</div>';
-    $$('#chips .chip').forEach((c) => c.classList.toggle('on', c.textContent === flt));
+  let flt = 'All', owned = null;  // owned: Set of release ids already in your library (null = unknown)
+  const render = () => {
+    const missingOnly = S.missingOnly && owned;
+    const byType = rel.filter((x) => { const t = (x.type || 'ALBUM').toUpperCase(); return flt === 'All' || (flt === 'Albums' ? t === 'ALBUM' : t !== 'ALBUM'); });
+    const list = missingOnly ? byType.filter((x) => !owned.has(String(x.id))) : byType;
+    $('#disco').innerHTML = list.map((x) => {
+      const typ = `${yearOf(x)} • ${(x.type || 'Album')[0] + (x.type || 'album').slice(1).toLowerCase()}`;
+      let html = card('album', x, x.title, typ, img(x.cover));
+      if (owned && owned.has(String(x.id)) && !isQueued('album', x)) html = html.replace('<div class="s">', '<div class="s have">✓ In your library · ');
+      return html;
+    }).join('') || `<div class="muted">${missingOnly ? `You have all ${byType.length} — nothing missing ✓` : 'Nothing here.'}</div>`;
+    $$('#chips .chip[data-f]').forEach((c) => c.classList.toggle('on', c.dataset.f === flt));
+    $('#miss').classList.toggle('on', !!S.missingOnly);
+    $('#libcount').textContent = owned ? (owned.size || byType.some((x) => owned.has(String(x.id))) ? `${byType.filter((x) => !owned.has(String(x.id))).length} of ${byType.length} not in your library` : "You don't have anything by this artist yet.") : '';
     updateSel();
+  };
+  const loadOwned = async () => {
+    if (!S.st.library.kind) return false;
+    if (owned) return true;
+    $('#libcount').textContent = 'Checking your library…';
+    try {
+      const r = await api('/api/owned', { method: 'POST', body: { artist: a.name, albums: rel.map((x) => ({ id: x.id, title: x.title })) } });
+      if (!r.available) return false;
+      owned = new Set(r.owned);
+      return true;
+    } catch (e) { $('#libcount').textContent = e.message; return false; }
   };
   main(`<div class="hero" style="--tint:#4a4a4a"><img class="round" src="${img(a.picture, 480)}" alt="">
       <div><div class="kind">Artist${srcBadge(a)}</div><div class="title${(a.name || '').length > 24 ? ' long' : ''}">${esc(a.name)}</div>
@@ -279,10 +300,19 @@ async function pageArtist(id) {
     <div class="actions"><button class="pill primary" ${rel.length ? '' : 'disabled'} onclick="confirm('Download all ${rel.length} releases by ' + ${JSON.stringify(JSON.stringify(a.name))} + '?') && download([REG.get('${k}')])">⬇ Download everything</button>
       ${selButton('sel-alb')}<span class="dim small">Tip: Ctrl/Shift-click covers to pick several</span></div>
     <div class="page"><div class="row" style="margin:18px 0 14px"><h2 style="margin:0">Discography</h2>
-      <div class="chips" id="chips">${['All', 'Albums', 'EPs & Singles'].map((c) => `<button class="chip">${esc(c)}</button>`).join('')}</div></div>
+      <div class="chips" id="chips">${['All', 'Albums', 'EPs & Singles'].map((c) => `<button class="chip" data-f="${esc(c)}">${esc(c)}</button>`).join('')}
+        <button class="chip miss" id="miss" title="Show only releases that aren't in your library (remasters and deluxe editions count as owned)"><svg viewBox="0 0 24 24" width="13" height="13" style="vertical-align:-2px;margin-right:5px"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.6"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>Not in my library</button></div>
+      <span class="small muted" id="libcount"></span></div>
       <div class="grid" id="disco"></div></div>`);
-  $$('#chips .chip').forEach((c) => (c.onclick = () => render(c.textContent)));
-  render('All');
+  $$('#chips .chip[data-f]').forEach((c) => (c.onclick = () => { flt = c.dataset.f; render(); }));
+  $('#miss').onclick = async () => {
+    if (!S.st.library.kind) { status('Connect your library first (Settings → Your library).', 'warn'); return go('#/settings'); }
+    S.missingOnly = !S.missingOnly;
+    if (S.missingOnly && !(await loadOwned())) S.missingOnly = false;
+    render();
+  };
+  render();
+  if (S.st.library.kind && !isDz(a)) loadOwned().then((okk) => okk && render());
 }
 
 async function pageAlbum(id, highlight) {
