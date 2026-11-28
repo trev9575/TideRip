@@ -701,6 +701,34 @@ async def artist(request):
     return await _tidal_page(st, "artist", i, lambda: st.backend.artist(i))
 
 
+@routes.get("/api/artist/{id}/similar")
+async def artist_similar(request):
+    """Similar artists for an artist page: Tidal, or Deezer while Tidal is rate-limiting (cached for a day)."""
+    st, i = S(request), request.match_info["id"]
+    name = request.query.get("n", "")
+    key = ("similar", i)
+    hit = st.page_cache.get(key)
+    if hit and time.time() - hit[0] < 86400:
+        items = hit[1]
+    else:
+        cat = C.Catalog(st.backend, st.deezer)
+        try:
+            raw = await asyncio.wait_for(cat.similar({"id": i, "name": name}), 30)
+        except Exception as e:  # noqa: BLE001
+            return _api_error(e)
+        items = [{"id": a.get("id"), "name": a.get("name"), "picture": a.get("picture")}
+                 for a in raw if a.get("name") and C.norm(a.get("name")) != C.norm(name)][:18]
+        if items:
+            st.page_cache[key] = (time.time(), items)
+    try:
+        idx = await _library_index(st)
+    except Exception:  # noqa: BLE001
+        idx = None
+    if idx is not None:
+        items = [{**a, "in_library": C.norm(a["name"]) in idx.titles_of} for a in items]
+    return web.json_response({"artists": items})
+
+
 @routes.get("/api/album/{id}")
 async def album(request):
     st, i = S(request), request.match_info["id"]
@@ -733,6 +761,21 @@ def _lib_key(st: "State"):
     return (s.get("library_kind"), s.get("library_path"), s.get("plex_url"), s.get("plex_section"))
 
 
+_lib_lock = asyncio.Lock()
+
+
+async def _library_index(st: "State"):
+    """Your library as an OwnedIndex, read at most every 15 minutes (None if no library is connected)."""
+    if not st.settings.get("library_kind"):
+        return None
+    async with _lib_lock:
+        c = st.lib_cache
+        if c.get("key") != _lib_key(st) or time.time() - c.get("t", 0) > 900:
+            lib, _ = await asyncio.get_running_loop().run_in_executor(None, lambda: st.read_library(lambda *a: None))
+            c.update({"key": _lib_key(st), "lib": lib, "index": C.OwnedIndex(lib), "t": time.time()})
+        return c["index"]
+
+
 @routes.post("/api/owned")
 async def owned(request):
     """Which of these releases by an artist are already in your library? (library cached for 15 minutes)"""
@@ -740,15 +783,12 @@ async def owned(request):
     b = await body(request)
     if not st.settings.get("library_kind"):
         return web.json_response({"available": False})
-    c = st.lib_cache
-    if c.get("key") != _lib_key(st) or time.time() - c.get("t", 0) > 900:
-        try:
-            lib, _ = await asyncio.get_running_loop().run_in_executor(None, lambda: st.read_library(lambda *a: None))
-        except Exception as e:  # noqa: BLE001
-            return web.json_response({"error": f"Couldn't read your library: {e}"}, status=400)
-        c.update({"key": _lib_key(st), "lib": lib, "index": C.OwnedIndex(lib), "t": time.time()})
+    try:
+        index = await _library_index(st)
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"error": f"Couldn't read your library: {e}"}, status=400)
     albums = [x for x in b.get("albums", []) if isinstance(x, dict)]
-    ids = sorted(c["index"].owned_ids(b.get("artist", ""), albums))
+    ids = sorted(index.owned_ids(b.get("artist", ""), albums))
     return web.json_response({"available": True, "owned": ids, "any": bool(ids)})
 
 

@@ -327,7 +327,8 @@ async function pageArtist(id, params) {
       <div class="chips" id="chips">${['All', 'Albums', 'EPs & Singles'].map((c) => `<button class="chip" data-f="${esc(c)}">${esc(c)}</button>`).join('')}
         <button class="chip miss" id="miss" title="Show only releases that aren't in your library (remasters and deluxe editions count as owned)"><svg viewBox="0 0 24 24" width="13" height="13" style="vertical-align:-2px;margin-right:5px"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.6"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>Not in my library</button></div>
       <span class="small muted" id="libcount"></span></div>
-      <div class="grid" id="disco"></div></div>`);
+      <div class="grid" id="disco"></div>
+      <div id="similar-wrap"><h2>Similar artists</h2><div class="grid" id="similar"><div class="muted small">Finding similar artists…</div></div></div></div>`);
   $$('#chips .chip[data-f]').forEach((c) => (c.onclick = () => { flt = c.dataset.f; render(); }));
   $('#miss').onclick = async () => {
     if (!S.st.library.kind) { status('Connect your library first (Settings → Your library).', 'warn'); return go('#/settings'); }
@@ -337,6 +338,22 @@ async function pageArtist(id, params) {
   };
   render();
   if (S.st.library.kind && !isDz(a)) loadOwned().then((okk) => okk && render());
+  loadSimilar(a);
+}
+
+async function loadSimilar(a) {
+  const el = $('#similar');
+  if (!el) return;
+  try {
+    const r = await api(`/api/artist/${encodeURIComponent(a.id)}/similar?n=${encodeURIComponent(a.name || '')}`);
+    if (!$('#similar')) return;  // navigated away
+    if (!r.artists.length) { $('#similar-wrap').classList.add('hidden'); return; }
+    $('#similar').innerHTML = r.artists.slice(0, 12).map((x) => {
+      let html = card('artist', x, x.name, x.in_library ? '✓ In your library' : 'Artist', img(x.picture), true);
+      if (x.in_library) html = html.replace('<div class="s">', '<div class="s have">');
+      return html;
+    }).join('');
+  } catch { $('#similar-wrap')?.classList.add('hidden'); }
 }
 
 async function pageAlbum(id, highlight, params) {
