@@ -267,6 +267,9 @@ def norm(s: str | None) -> str:
     """Normalise a title/artist for loose matching (drops '(Deluxe)', punctuation...)."""
     if not s:
         return ""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", str(s))
+    s = "".join(c for c in s if not unicodedata.combining(c))  # "JAŸ-Z" -> "JAY-Z", "Sangaré" -> "Sangare"
     s = s.casefold()
     s = _PAREN_RE.sub(" ", s)
     s = re.sub(r"\s[-–:]\s.*\b(remaster(ed)?|deluxe|edition|version|anniversary|expanded|bonus|mono|stereo)\b.*$",
@@ -416,6 +419,7 @@ class DownloadJob:
     row: str = ""
     status: str = "Queued"
     data: dict = field(default_factory=dict)
+    done_ids: list = field(default_factory=list)  # songs already finished (kept across restarts)
 
 
 @dataclass
@@ -641,7 +645,8 @@ class Backend:
     # ---------------- suggestions ----------------
     async def suggest(self, library: dict, max_seeds: int, max_similar: int,
                       include_eps: bool, include_own_artists: bool, progress,
-                      new_days: int = 90, new_singles: bool = True, plays: dict | None = None):
+                      new_days: int = 90, new_singles: bool = True, plays: dict | None = None,
+                      top_tracks: list | None = None, balance: float = 0.5):
         """library: {artist_display_name: set(normalised album titles)}
 
         Returns (suggestions, new_and_hot), each a list of Suggestion in "best for you" order.
@@ -670,16 +675,19 @@ class Backend:
                 owned_titles[t].add(norm(a))
         owned_artists = {norm(a) for a in library}
 
+        index = OwnedIndex(library)
+
         def is_owned(artist_name: str, title_n: str) -> bool:
-            arts = owned_titles.get(title_n)
-            if not arts:
-                return False
-            an = norm(artist_name)
-            return any(x == an or (len(x) > 3 and (x in an or an in x)) or x == norm("Various Artists")
-                       for x in arts)
+            return bool(index.owned_ids(artist_name, [{"id": "x", "title": title_n, "artist": {"name": artist_name}}]))
 
         skip = {norm("Various Artists"), norm("Various"), norm("Soundtrack"), norm("Unknown Artist"), ""}
-        plays = plays or {}
+        plays = dict(plays or {})
+        top_tracks = [t for t in (top_tracks or []) if t.get("artist") and t.get("title")]
+        recent_cut = time.time() - 60 * 86400
+        if top_tracks:
+            # what you actually listen to: song plays (recent ones count 1.5x), folded into each artist's score
+            for t in top_tracks:
+                plays[t["artist"]] = plays.get(t["artist"], 0) + 2 * t["plays"] * (1.5 if t.get("last", 0) >= recent_cut else 1)
         use_plays = any(v > 0 for v in plays.values())
         # what you PLAY decides your starting artists (when Plex gives us play counts); otherwise what you own
         seeds = sorted(((a, t) for a, t in library.items() if norm(a) not in skip),
@@ -734,6 +742,35 @@ class Backend:
                 info.setdefault(k, a)
             progress(f"Finding similar artists… {i}/{len(tasks)}", 25 + 25 * i / max(len(tasks), 1))
 
+        # 2b) songs you play the most: artists that turn up in each song's "radio" ---------------------
+        songs = sorted(top_tracks, key=lambda t: t["plays"] * (1.5 if t.get("last", 0) >= recent_cut else 1),
+                       reverse=True)[:15]
+        if songs:
+            progress("Your most-played songs: " + ", ".join(f"“{t['title']}”" for t in songs[:4])
+                     + (" …" if len(songs) > 4 else ""), 50)
+
+        async def get_radio(t):
+            async with sem:
+                return t, await cat.track_radio(t)
+
+        tasks = [get_radio(t) for t in songs]
+        for i, coro in enumerate(asyncio.as_completed(tasks), 1):
+            t, items = await coro
+            label = f"♪ {t['title']}"
+            seed_weight[label] = 1.0 + 1.4 * math.log1p(t["plays"] * (1.5 if t.get("last", 0) >= recent_cut else 1))
+            for rank, tr in enumerate(items[:40]):
+                a = tr.get("artist") or ((tr.get("artists") or [None])[0]) or {}
+                name = a.get("name")
+                if not name or norm(name) == norm(t["artist"]):
+                    continue
+                if not include_own_artists and norm(name) in owned_artists:
+                    continue
+                k = akey(a)
+                affinity[k][label] += seed_weight[label] / (1.0 + 0.12 * rank)
+                rank_in[label].setdefault(k, rank)
+                info.setdefault(k, a)
+            progress(f"Finding music like your most-played songs… {i}/{len(tasks)}", 50)
+
         if include_own_artists:
             for name, s in seed_hits:
                 k = akey(s)
@@ -750,14 +787,15 @@ class Backend:
         # choose which similar artists to look at: every seed's closest few first (fair share),
         # then fill up by overall match - never by popularity.
         chosen: list = []
-        if seed_hits and affinity:
-            per_seed = max(2, math.ceil(max_similar / len(seed_hits)))
-            for name, _ in seed_hits:
+        seeds_all = [n for n in rank_in if rank_in[n]]
+        if seeds_all and affinity:
+            per_seed = max(2, math.ceil(max_similar / len(seeds_all)))
+            for name in seeds_all:
                 for k in sorted(rank_in[name], key=rank_in[name].get)[:per_seed]:
                     if k not in chosen:
                         chosen.append(k)
             for k in sorted(affinity, key=total_aff, reverse=True):
-                if len(chosen) >= max_similar + len(seed_hits):
+                if len(chosen) >= max_similar + len(seeds_all):
                     break
                 if k not in chosen:
                     chosen.append(k)
@@ -807,16 +845,17 @@ class Backend:
             progress(f"Checking new releases… {i}/{len(tasks)}", 85 + 15 * i / max(len(tasks), 1))
 
         own_ids = {akey(s) for _, s in seed_hits}
-        out = self._rank(list(cand.values()), affinity, own_ids, primary_seed, seed_weight, per_artist=3)
+        out = self._rank(list(cand.values()), affinity, own_ids, primary_seed, seed_weight, per_artist=3,
+                         balance=balance)
         hot = self._rank(list(new_hot.values()), affinity, own_ids, primary_seed, seed_weight, per_artist=2,
-                         own_boost=True)
+                         own_boost=True, balance=balance)
         await cat.close()
         progress(f"Found {len(out)} suggestions and {len(hot)} new releases "
                  f"from {len(seed_hits)} of your artists{cat.source_note()}.", 100)
         return out, hot
 
     @staticmethod
-    def _rank(items, affinity, own_ids, primary_seed, seed_weight, per_artist=3, own_boost=False):
+    def _rank(items, affinity, own_ids, primary_seed, seed_weight, per_artist=3, own_boost=False, balance=0.5):
         """Score = match x within-neighbourhood popularity, then a fair-share interleave across your artists."""
         if not items:
             return []
@@ -854,7 +893,10 @@ class Backend:
             else:
                 m = math.sqrt(sum(affinity[s.artist_id].values()) / max_aff) if s.artist_id in affinity else 0.2
             s.match = int(round(100 * m))
-            s.score = m * (0.35 + 0.65 * s.pop_pct)
+            # popularity: half "popular within this neighbourhood", half Tidal/Deezer popularity overall
+            pop = 0.5 * s.pop_pct + 0.5 * min(1.0, (s.popularity or 0) / 100)
+            b = max(0.0, min(1.0, balance))  # 0 = most popular, 1 = closest to what you listen to
+            s.score = b * m + (1 - b) * pop
 
         # fair-share interleave: each neighbourhood's quota grows with how much of that artist you own
         weight = {g: (seed_weight.get(g, 1.0) if g not in ("__own__",) else 6.0) for g in groups}
@@ -1041,6 +1083,21 @@ class PlexReadOnly:
     def library(self, section_key: str, progress=None) -> dict:
         return self.library_with_plays(section_key, progress)[0]
 
+    def top_tracks(self, section_key: str, limit: int = 200) -> list[dict]:
+        """Your most-played songs (read-only): [{title, artist, album, plays, last}], most played first."""
+        mc = self._get(f"/library/sections/{section_key}/all",
+                       {"type": 10, "sort": "viewCount:desc", "X-Plex-Container-Start": 0,
+                        "X-Plex-Container-Size": limit})
+        out = []
+        for m in mc.get("Metadata", []) or []:
+            plays = int(m.get("viewCount") or 0)
+            if plays <= 0:
+                continue
+            out.append({"title": m.get("title") or "", "artist": m.get("grandparentTitle") or m.get("originalTitle") or "",
+                        "album": m.get("parentTitle") or "", "plays": plays, "last": int(m.get("lastViewedAt") or 0)})
+        out.sort(key=lambda t: t["plays"], reverse=True)
+        return out
+
     def library_with_plays(self, section_key: str, progress=None) -> tuple[dict, dict]:
         """({artist: set(album titles)}, {artist: listening score}). The score is total plays, with plays
         from albums you listened to in the last 60 days counting 1.5x."""
@@ -1071,6 +1128,7 @@ async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_r
     except Exception:  # noqa: BLE001
         cache = {}
     cat = Catalog(backend, getattr(backend, "deezer", None))
+    index = OwnedIndex(library)
     sem = asyncio.Semaphore(3)
     done = 0
 
@@ -1102,6 +1160,7 @@ async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_r
                 on_result({"artist": name, "status": f"error: {friendly_error(e)}", "missing": [], "owned": 0})
                 return
         owned = library.get(name, set())
+        have_ids = index.owned_ids(name, releases)
         best: dict = {}
         for r in releases:
             t = r.get("title") or ""
@@ -1110,7 +1169,7 @@ async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_r
             if opts["hide_comp"] and (_COMP_RE.search(t) or (r.get("type") or "").upper() == "COMPILATION"):
                 continue
             n = norm(t)
-            if not n or n in owned or any(len(o) > 5 and (n.startswith(o) or o.startswith(n)) for o in owned):
+            if not n or str(r.get("id")) in have_ids:
                 continue
             cur = best.get(n)  # several versions of one album (explicit/clean, deluxe): keep the best
             score = (bool(r.get("explicit")), r.get("popularity") or 0)
@@ -1593,6 +1652,7 @@ class DownloadManager:
         self.proc = None
         self.current: DownloadJob | None = None
         self._cancel = False
+        self.stopping = False
         threading.Thread(target=self._loop, daemon=True).start()
 
     def submit(self, job: DownloadJob, opts: dict):
@@ -1605,6 +1665,7 @@ class DownloadManager:
             p.terminate()
 
     def shutdown(self):
+        self.stopping = True
         self.cancel_current()
 
     def _loop(self):
@@ -1624,7 +1685,7 @@ class DownloadManager:
     def _run_job(self, ctx, job: DownloadJob, opts: dict):
         self.current, self._cancel = job, False
         self.ui.post("job_status", job.row, "Downloading…")
-        done_ids: set = set()
+        done_ids: set = set(job.done_ids)
         summary = None
         last_err = None
         for attempt in range(JOB_RESTARTS + 1):
@@ -1657,6 +1718,8 @@ class DownloadManager:
                     _LOG_QUEUE.put(f"[{msg[1]}] {msg[2]}")
                 elif kind == "track_ok":
                     done_ids.add(msg[1])
+                    if msg[1] not in job.done_ids:
+                        job.done_ids.append(msg[1])
                     self.ui.post("jobevt", job.row, "t_state", (msg[1], "ok"))
                 elif kind == "hb":
                     pass
@@ -1682,6 +1745,8 @@ class DownloadManager:
                 _LOG_QUEUE.put(f"[INFO] Restarting this download ({attempt + 1}/{JOB_RESTARTS}); "
                                f"{len(done_ids)} finished track(s) will be kept.")
                 time.sleep(3 * (attempt + 1))
+        if self._cancel and self.stopping:
+            return  # app shutting down: leave the job as it was so it resumes on the next start
         if self._cancel:
             status = "Cancelled"
         elif summary:
@@ -1967,9 +2032,133 @@ class Catalog:
             return []
         return [a for a in out if (a["type"] == "ALBUM" or (eps and a["type"] in ("EP", "SINGLE")))]
 
+    async def track_radio(self, song: dict) -> list[dict]:
+        """Songs like this one: Tidal's track radio, or (while Tidal is rate-limiting) Deezer's radio for the
+        song's artist. Returns Tidal-shaped track dicts (each has an artist and an album)."""
+        title, artist = song.get("title", ""), song.get("artist", "")
+        q = f"{artist} {title}"
+
+        async def tidal():
+            items = await self.b.search("track", q)
+            hit = next((x for x in items[:10] if norm(x.get("title")) == norm(title)
+                        and norm(item_artist(x)).startswith(norm(artist)[:6])), None)
+            if not hit:
+                return []
+            return (await self.b.api(f"tracks/{hit['id']}/radio", {"limit": 50})).get("items", [])
+
+        r = await self._tidal(tidal)
+        if r is not _FAIL and r:
+            return r
+        try:
+            d = await self.dz._get("/search/track", {"q": q, "limit": 5})
+            data = d.get("data", [])
+            hit = next((x for x in data if norm(x.get("title_short") or x.get("title")) == norm(title)), None) \
+                or (data[0] if data else None)
+            if not hit or not (hit.get("artist") or {}).get("id"):
+                return []
+            self.used.add("deezer")
+            rd = await self.dz._get(f"/artist/{hit['artist']['id']}/radio", {"limit": 50})
+            return [Deezer.track(x) for x in rd.get("data", [])]
+        except Exception:  # noqa: BLE001
+            return []
+
     def source_note(self) -> str:
         if "deezer" in self.used and "tidal" in self.used:
             return " (Tidal was rate-limiting, so part of this came from Deezer)"
         if "deezer" in self.used:
             return " (from Deezer — Tidal was rate-limiting)"
         return ""
+
+
+# ======================================================================================
+# "Do I already have this?" - library ownership that survives renamed artists ("Kanye West" is
+# "Ye" in Plex), collaborations ("Watch the Throne" under JAY-Z) and side projects ("¥$").
+# ======================================================================================
+_GENERIC_TITLES = None
+_SEQUEL_TAIL = re.compile(r"^(\d+|ii|iii|iv|v|vi|pt\d*|part\d*|vol\d*|volume\d*|chapter\d*|act\d*)$")
+
+
+def _generic_titles() -> set:
+    global _GENERIC_TITLES
+    if _GENERIC_TITLES is None:
+        _GENERIC_TITLES = {norm(x) for x in (
+            "Greatest Hits", "Best Of", "The Best Of", "Live", "Unplugged", "Remixes", "Untitled", "Collection",
+            "The Collection", "Anthology", "Essentials", "The Essential", "Demos", "Singles", "Hits", "Unknown Album",
+            "Self Titled", "Instrumentals", "Acoustic", "Christmas", "EP", "Mixtape", "Deluxe", "Love", "Home",
+            "Intro", "Gold", "Platinum", "Classics", "Number Ones", "Icon", "Rarities", "B-Sides")}
+    return _GENERIC_TITLES
+
+
+def same_title(a: str, b: str) -> bool:
+    """Normalised album titles that name the same album. Allows edition suffixes, but 'Donda' is not 'Donda 2'."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) <= 5 or not long_.startswith(short):
+        return False
+    return not _SEQUEL_TAIL.match(long_[len(short):])
+
+
+class OwnedIndex:
+    """Built once per library read. owned_ids() says which releases of an artist you already have."""
+
+    def __init__(self, library: dict):
+        self.titles_of: dict = defaultdict(set)   # normalised library artist -> normalised album titles
+        self.by_title: dict = defaultdict(set)    # normalised album title -> normalised library artists
+        for artist, titles in library.items():
+            na = norm(artist)
+            for t in titles:
+                if t:
+                    self.titles_of[na].add(t)
+                    self.by_title[t].add(na)
+        self._all_titles = list(self.by_title)
+
+    def _artists_with(self, n: str) -> set:
+        out = set(self.by_title.get(n, ()))
+        if len(n) > 5:
+            for t in self._all_titles:
+                if t != n and same_title(n, t):
+                    out |= self.by_title[t]
+        return out
+
+    def artist_titles(self, artist_name: str, release_titles: list | None = None) -> set:
+        """Titles you own by this artist: same name, a looser name match, or an alias - a library artist that
+        holds two or more of this artist's releases (e.g. "Ye" for "Kanye West")."""
+        an = norm(artist_name)
+        mine: set = set()
+        for la, ts in self.titles_of.items():
+            if la == an or (len(an) > 3 and len(la) > 3 and (an in la or la in an)):
+                mine |= ts
+        if release_titles:
+            counts: Counter = Counter()
+            for t in {norm(x) for x in release_titles if x}:
+                if t:
+                    for la in self._artists_with(t):
+                        counts[la] += 1
+            for la, c in counts.items():
+                if c >= 2:
+                    mine |= self.titles_of[la]
+        return mine
+
+    def owned_ids(self, artist_name: str, releases: list) -> set:
+        mine = self.artist_titles(artist_name, [r.get("title") for r in releases])
+        generic = _generic_titles()
+        out = set()
+        for r in releases:
+            n = norm(r.get("title"))
+            if not n:
+                continue
+            if any(same_title(n, o) for o in mine):
+                out.add(str(r.get("id")))
+                continue
+            # filed under another artist in your library: a collaboration / side project / alias
+            holders = self._artists_with(n)
+            if not holders:
+                continue
+            credited = {norm((r.get("artist") or {}).get("name"))} | {norm(a.get("name")) for a in (r.get("artists") or [])}
+            credited.discard("")
+            if holders & credited or (len(n) >= 8 and n not in generic):
+                out.add(str(r.get("id")))
+        return out

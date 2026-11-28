@@ -224,6 +224,23 @@ class JobView:
                 if state == "error" and len(args) > 2:
                     t["err"] = C.friendly_error(RuntimeError(args[2]))
 
+    def to_disk(self) -> dict:
+        j = self.job
+        return {"row": j.row, "media_type": j.media_type, "item_id": j.item_id, "label": j.label,
+                "status": j.status, "data": j.data, "done_ids": list(j.done_ids), "added": self.added,
+                "tracks": self.tracks, "order": self.order, "alias": self.alias, "albums": self.albums}
+
+    @classmethod
+    def from_disk(cls, d: dict) -> "JobView":
+        job = C.DownloadJob(d["media_type"], str(d["item_id"]), d.get("label", ""), row=d["row"],
+                            status=d.get("status", "Queued"), data=d.get("data") or {},
+                            done_ids=list(d.get("done_ids") or []))
+        jv = cls(job)
+        jv.added = d.get("added", time.time())
+        jv.tracks, jv.order = d.get("tracks") or {}, d.get("order") or []
+        jv.alias, jv.albums = d.get("alias") or {}, d.get("albums") or {}
+        return jv
+
     def to_dict(self):
         j = self.job
         text, tag = job_status_text(j.status)
@@ -294,6 +311,7 @@ class State:
         self.gaps_running = False
         self.login_task = None
         self.lib_cache: dict = {}
+        self._queue_dirty = False
 
     # ---------- persistence helpers
     @staticmethod
@@ -317,6 +335,40 @@ class State:
 
     def save_settings(self):
         C.save_settings(self.settings)
+
+    # ---------- the download queue survives restarts / container updates
+    def save_queue(self):
+        self._save_json("queue.json", {"n": self._job_n,
+                                       "jobs": [jv.to_disk() for jv in sorted(self.jobs.values(), key=lambda v: v.added)]})
+        self._queue_dirty = False
+
+    def restore_queue(self):
+        saved = self._load_json("queue.json", {})
+        resumed = 0
+        self._job_n = max(self._job_n, int(saved.get("n", 0)))
+        opts = None
+        for d in saved.get("jobs", []):
+            try:
+                jv = JobView.from_disk(d)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Skipping a saved queue item: %s", e)
+                continue
+            self.jobs[jv.job.row] = jv
+            if jv.job.status in ("Queued", "Downloading…"):
+                jv.job.status = "Queued"
+                for t in jv.tracks.values():  # anything that was mid-flight starts over (finished songs are kept)
+                    if t.get("state") not in ("ok", "swapped", "skipped", "unavailable_final", "error"):
+                        t.update({"state": "waiting", "frac": 0.0, "speed": 0.0})
+                self.queued_keys.add((jv.job.media_type, jv.job.item_id))
+                opts = opts or self.download_opts()
+                self.downloads.submit(jv.job, opts)
+                resumed += 1
+            elif jv.job.status.startswith(("Done", "Skipped")):
+                self.queued_keys.add((jv.job.media_type, jv.job.item_id))
+        if resumed:
+            log.info("Resuming %d queued download(s) from before the restart", resumed)
+            o = self.download_opts()
+            self.backend.apply_download_settings(o["folder"], o["quality"], o["skip_history"], o["source_subdirs"])
 
     # ---------- engine events (arrive on the event loop)
     def on_engine_event(self, kind, args):
@@ -342,9 +394,14 @@ class State:
             pass
 
     async def flush_loop(self):
+        last_save = 0.0
         while True:
             await asyncio.sleep(0.3)
+            if self._queue_dirty and time.time() - last_save > 2:
+                self.save_queue()
+                last_save = time.time()
             if self._dirty:
+                self._queue_dirty = True
                 rows, self._dirty = self._dirty, set()
                 cur = self.downloads.current.row if self.downloads.current else None
                 for r in rows:
@@ -419,6 +476,8 @@ class State:
             self.downloads.submit(job, o)
             self.bus.publish("job", self.jobs[job.row].to_dict())
             added += 1
+        if added:
+            self.save_queue()
         return added
 
 
@@ -478,7 +537,7 @@ async def state(request):
                                             "use_plays", "plex_url", "plex_section_title", "plex_name", "library_kind",
                                             "library_path", "seeds", "similar", "inc_eps", "inc_own", "new_days",
                                             "new_singles", "gaps_top", "gaps_eps", "gaps_live", "gaps_comp",
-                                            "search_source", "main_artist_only")},
+                                            "search_source", "main_artist_only", "balance")},
         "plex_token_set": bool(st.settings.get("plex_token")), "music_dir": MUSIC_DIR,
         "library": st.library_desc(),
         "naming": {"folder": fp.folder_format, "track": fp.track_format, "ascii": fp.restrict_characters,
@@ -687,21 +746,10 @@ async def owned(request):
             lib, _ = await asyncio.get_running_loop().run_in_executor(None, lambda: st.read_library(lambda *a: None))
         except Exception as e:  # noqa: BLE001
             return web.json_response({"error": f"Couldn't read your library: {e}"}, status=400)
-        c.update({"key": _lib_key(st), "lib": lib, "t": time.time()})
-    an = C.norm(b.get("artist", ""))
-    owned_titles: set = set()
-    for a, t in c["lib"].items():
-        n = C.norm(a)
-        if n == an or (len(an) > 3 and len(n) > 3 and (an in n or n in an)):
-            owned_titles |= t
-
-    def have(title):
-        n = C.norm(title)
-        return bool(n) and (n in owned_titles or any(len(o) > 5 and (n.startswith(o) or o.startswith(n))
-                                                     for o in owned_titles))
-
-    ids = [str(x.get("id")) for x in b.get("albums", []) if have(x.get("title", ""))]
-    return web.json_response({"available": True, "owned": ids, "any": bool(owned_titles)})
+        c.update({"key": _lib_key(st), "lib": lib, "index": C.OwnedIndex(lib), "t": time.time()})
+    albums = [x for x in b.get("albums", []) if isinstance(x, dict)]
+    ids = sorted(c["index"].owned_ids(b.get("artist", ""), albums))
+    return web.json_response({"available": True, "owned": ids, "any": bool(ids)})
 
 
 @routes.get("/api/tidal-status")
@@ -740,6 +788,7 @@ async def jobs_remove(request):
             del st.jobs[jid]
             removed.append(jid)
     st.bus.publish("jobs_removed", removed)
+    st.save_queue()
     return ok(removed=removed)
 
 
@@ -750,6 +799,7 @@ async def jobs_clear(request):
     for jid in gone:
         del st.jobs[jid]
     st.bus.publish("jobs_removed", gone)
+    st.save_queue()
     return ok(removed=gone)
 
 
@@ -761,7 +811,7 @@ async def settings(request):
     allowed = {"folder": str, "quality": int, "skip_history": bool, "source_subdirs": bool, "find_alternates": bool,
                "use_plays": bool, "seeds": int, "similar": int, "inc_eps": bool, "inc_own": bool, "new_days": int,
                "new_singles": bool, "gaps_top": int, "gaps_eps": bool, "gaps_live": bool, "gaps_comp": bool,
-               "search_source": str, "main_artist_only": bool}
+               "search_source": str, "main_artist_only": bool, "balance": int}
     for k, typ in allowed.items():
         if k in b:
             try:
@@ -893,6 +943,13 @@ async def suggest(request):
             library, plays = await loop.run_in_executor(None, lambda: st.read_library(progress))
             if not library:
                 raise RuntimeError("No artists/albums found in your library.")
+            top = []
+            if s.get("use_plays", True) and s.get("library_kind") == "plex":
+                plex = C.PlexReadOnly(s.get("plex_url", ""), s.get("plex_token", ""))
+                try:
+                    top = await loop.run_in_executor(None, lambda: plex.top_tracks(s.get("plex_section", "")))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Couldn't read most-played songs from Plex: %s", e)
             if not s.get("use_plays", True):
                 plays = None
             progress(f"Your library: {len(library)} artists, {sum(len(v) for v in library.values())} albums. "
@@ -900,7 +957,7 @@ async def suggest(request):
             out, hot = await st.backend.suggest(library, int(s.get("seeds", 30)), int(s.get("similar", 60)),
                                                 bool(s.get("inc_eps", False)), bool(s.get("inc_own", False)),
                                                 progress, int(s.get("new_days", 90)), bool(s.get("new_singles", True)),
-                                                plays)
+                                                plays, top, int(s.get("balance", 50)) / 100)
             st.suggest = {"for_you": [suggestion_dict(x) for x in out], "new_hot": [suggestion_dict(x) for x in hot],
                           "at": time.time()}
             st._save_json("suggestions.json", st.suggest)
@@ -988,6 +1045,7 @@ async def on_startup(app):
     st: State = app["state"]
     st.loop = asyncio.get_running_loop()
     st.bus.loop = st.loop
+    st.restore_queue()
     app["flush"] = asyncio.ensure_future(st.flush_loop())
     threading.Thread(target=st.log_pump, daemon=True).start()
     lg = logging.getLogger("streamrip")
@@ -1004,6 +1062,14 @@ async def on_startup(app):
         asyncio.ensure_future(warm())
 
 
+async def on_shutdown(app):
+    st: State = app["state"]
+    st.downloads.stopping = True
+    st.save_queue()  # before stopping the download, so it is saved as "still to do"
+    st.downloads.shutdown()
+    log.info("Saved the download queue; it resumes on the next start.")
+
+
 async def on_cleanup(app):
     app["state"].downloads.shutdown()
     await app["state"].deezer.close()
@@ -1015,6 +1081,7 @@ def make_app() -> web.Application:
     app.add_routes(routes)
     app.router.add_static("/static/", WEB_DIR, show_index=False)
     app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
     app.on_cleanup.append(on_cleanup)
     return app
 

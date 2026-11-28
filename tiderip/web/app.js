@@ -312,7 +312,7 @@ async function pageArtist(id, params) {
     if (owned) return true;
     $('#libcount').textContent = 'Checking your library…';
     try {
-      const r = await api('/api/owned', { method: 'POST', body: { artist: a.name, albums: rel.map((x) => ({ id: x.id, title: x.title })) } });
+      const r = await api('/api/owned', { method: 'POST', body: { artist: a.name, albums: rel.map((x) => ({ id: x.id, title: x.title, artist: x.artist, artists: x.artists })) } });
       if (!r.available) return false;
       owned = new Set(r.owned);
       return true;
@@ -362,14 +362,17 @@ async function pageAlbum(id, highlight, params) {
 async function pageForYou() {
   const st = S.st.settings, lib = S.st.library;
   main(`<div class="page"><h1>Albums you might like</h1>
-    <div class="sub">Based on the artists in your library${st.use_plays !== false && lib.kind === 'plex' ? ' — weighted by what you actually play on Plex' : ''}. Your library is only read, never changed.</div>
+    <div class="sub">${st.use_plays !== false && lib.kind === 'plex' ? 'Based on the songs and artists you play most on Plex, and what\'s popular' : 'Based on the artists in your library and what\'s popular'}${lib.kind && lib.kind !== 'plex' ? ' — connect your Plex server to use what you actually listen to' : ''}. Your library is only read, never changed.</div>
     <div class="box"><div class="row"><b>Library:</b> <span>${esc(lib.text)}</span><a class="pill sm" href="#/settings" onclick="setTimeout(()=>scrollToId('library'),50)">Change</a>
       <span class="grow"></span><button class="pill primary" id="sbtn" onclick="runSuggest()">✦ Find suggestions</button></div>
+      <div class="row" style="margin-top:12px"><span class="small muted">Most popular</span>
+        <input type="range" id="sbal" min="0" max="100" step="5" value="${st.balance ?? 50}" style="width:240px;accent-color:var(--accent)">
+        <span class="small muted">Closest to what I listen to</span><span class="dim small" id="sbalv"></span></div>
       <details style="margin-top:10px"><summary class="muted small" style="cursor:pointer">Options</summary><div class="form" id="sopts">
         <label>Starting artists</label><div class="row"><input type="number" data-s="seeds" min="5" max="200" value="${st.seeds ?? 30}"> your top artists, checking up to <input type="number" data-s="similar" min="10" max="300" value="${st.similar ?? 60}"> similar artists</div>
         <label>Include</label><div><label class="check"><input type="checkbox" data-s="inc_eps" ${st.inc_eps ? 'checked' : ''}> EPs &amp; singles</label>
           <label class="check"><input type="checkbox" data-s="inc_own" ${st.inc_own ? 'checked' : ''}> Missing albums by artists I already have</label>
-          <label class="check"><input type="checkbox" data-s="use_plays" ${st.use_plays !== false ? 'checked' : ''}> Weight by what I actually play (Plex server only)</label></div>
+          <label class="check"><input type="checkbox" data-s="use_plays" ${st.use_plays !== false ? 'checked' : ''}> Use what I actually play — my most-played songs and artists (Plex server only)</label></div>
         <label>New &amp; Hot</label><div class="row">Released in the last <input type="number" data-s="new_days" min="7" max="730" value="${st.new_days ?? 90}"> days
           <label class="check"><input type="checkbox" data-s="new_singles" ${st.new_singles !== false ? 'checked' : ''}> include new singles &amp; EPs</label></div></div></details>
       <div class="progress"><div id="sprog"></div></div><div id="sstat" class="small muted"></div></div>
@@ -380,6 +383,10 @@ async function pageForYou() {
       <span class="grow"></span>${selButton('sel-sugg')}</div>
     <div id="slist"></div></div>`);
   $$('#sopts [data-s]').forEach((el) => (el.onchange = () => saveSetting(el.dataset.s, el.type === 'checkbox' ? el.checked : +el.value)));
+  const balTxt = (v) => (v <= 20 ? 'mostly popular' : v >= 80 ? 'mostly my listening' : 'a mix of both');
+  $('#sbalv').textContent = `(${balTxt(+(st.balance ?? 50))} — applies next time you find suggestions)`;
+  $('#sbal').oninput = (e) => ($('#sbalv').textContent = `(${balTxt(+e.target.value)} — applies next time you find suggestions)`);
+  $('#sbal').onchange = (e) => saveSetting('balance', +e.target.value);
   $$('#sview .chip').forEach((c) => (c.onclick = () => { S.sview = c.textContent; renderSuggest(); }));
   $$('#sorder .chip').forEach((c) => (c.onclick = () => { S.sorder = c.textContent; renderSuggest(); }));
   $('#sfilter').oninput = (e) => { S.sfilter = e.target.value; renderSuggest(); };
@@ -400,16 +407,24 @@ function renderSuggest() {
   if (f) data = data.filter((s) => `${s.album.title} ${artistOf(s.album)} ${s.because.join(' ')}`.toLowerCase().includes(f));
   if (S.shide) data = data.filter((s) => !isQueued('album', s.album));
   const recent = new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10);
-  el.innerHTML = `<table class="tracks"><thead><tr><th class="n">#</th><th>Album</th><th>${hot ? 'Released' : 'Year'}</th><th>Type</th><th>Match</th><th>Popularity</th><th>${hot ? 'Why' : 'Because you have'}</th><th class="x"></th></tr></thead><tbody>${
+  el.innerHTML = `<table class="tracks"><thead><tr><th class="n">#</th><th>Album</th><th>${hot ? 'Released' : 'Year'}</th><th>Type</th><th>Match</th><th>Popularity</th><th>Why</th><th class="x"></th></tr></thead><tbody>${
     data.slice(0, 400).map((s) => {
       const a = s.album, k = keep('album', a), d = (a.releaseDate || '').slice(0, 10);
       return `<tr class="r${isQueued('album', a) ? ' q' : ''}" data-k="${k}"><td class="n">${s.rank}</td>
         <td><div class="cell"><img class="th" loading="lazy" src="${img(a.cover, 160)}" alt=""><div><span class="tt">${hot && d >= recent ? '🆕 ' : ''}${esc(a.title)}</span>${E(a)}<div class="ta">${esc(artistOf(a))}</div></div></div></td>
         <td class="ta">${hot ? d : yearOf(a)}</td><td class="ta">${esc((a.type || 'Album').toLowerCase())}</td><td class="ta">${s.match}%</td><td class="ta">${s.popularity}</td>
-        <td class="ta">${esc(s.because.slice(0, 3).join(', '))}${s.because.length > 3 ? '…' : ''}</td>
+        <td class="ta">${esc(whyText(s.because))}</td>
         <td class="x"><button class="rowdl" data-dl="${k}" title="Download">⬇</button></td></tr>`;
     }).join('')}</tbody></table>`;
   updateSel();
+}
+function whyText(because) {
+  const songs = because.filter((b) => b.startsWith('♪ ')).map((b) => `“${b.slice(2)}”`);
+  const arts = because.filter((b) => !b.startsWith('♪ '));
+  const parts = [];
+  if (songs.length) parts.push(`you play ${songs.slice(0, 2).join(', ')}${songs.length > 2 ? '…' : ''}`);
+  if (arts.length) parts.push(arts.slice(0, 2).join(', ') + (arts.length > 2 ? '…' : ''));
+  return parts.join(' · ');
 }
 async function runSuggest() {
   try {
