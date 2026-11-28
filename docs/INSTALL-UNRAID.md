@@ -119,19 +119,67 @@ Keep this file private. The private key is what lets a device use your Mullvad a
 
 ### 4b. Create the container
 
-1. Go to the **Docker** tab → **Add Container**.
-2. In **Template**, pick **TideRip** (under *User templates*). The form fills itself in.
-3. Set up the network so all of TideRip's traffic goes through gluetun:
-   - **Network Type:** if the list has **Container**, choose it and then pick **gluetun** under *Container Network*.
-   - If there's no *Container* option, choose **None**, click **Advanced View** (top right), and in
-     **Extra Parameters** make it: `--user 99:100 --net=container:gluetun`
-4. **Remove the "Web UI port" entry** from TideRip (click **Remove** next to it). The port now lives on gluetun,
-   from Part 3 step 3. If you leave it, Unraid will refuse to start the container.
-5. Check the two folders:
-   - **Appdata** → `/mnt/user/appdata/tiderip` (settings and your Tidal sign-in)
-   - **Music share** → the share Plex reads, e.g. `/mnt/user/music`. Inside TideRip this appears as `/music`.
-6. *(Optional)* **Password:** set one if other people use your network and you want TideRip locked anyway.
-7. Click **Apply**.
+**Before you start:** on the **Docker** tab, **gluetun** is running (green) and its logs show `healthy!`, and its port
+mapping is **Host 8686 → Container 8686** (or another free host port, e.g. 8687 — use that number below instead).
+
+**Open the form**
+
+1. Go to the **Docker** tab, scroll to the bottom and click **Add Container**.
+2. At the top right of the form, click the **Basic View** switch so it says **Advanced View**. Some fields below only
+   show up in Advanced View.
+3. Click the **Template** dropdown, scroll down to **[ User templates ]** and pick **TideRip** (it sorts alphabetically,
+   so scroll if you don't see it). The form fills in by itself: Name `TideRip`, Repository
+   `ghcr.io/trev9575/tiderip:latest`, plus an icon, a description and the folder fields.
+
+**Send its traffic through gluetun**
+
+4. Find **Network Type** and open the dropdown:
+   - **If you see "Container":** choose it. A new row, **Container Network**, appears; choose **gluetun** there. Then
+     check that **Extra Parameters** (Advanced View) contains only `--user 99:100`.
+   - **If there's no "Container" option:** choose **None**. Then find **Extra Parameters**, delete what's there and type
+     exactly: `--user 99:100 --net=container:gluetun`
+5. Find **WebUI** (Advanced View) and change it to `http://[IP]:8686/`, using gluetun's host port if you changed it.
+   This makes *WebUI* in TideRip's Docker menu open the right page.
+
+**Remove TideRip's own port**
+
+6. Scroll down to the row **Web UI port: 8686**. Click **Remove** at the right end of that row and confirm. A container
+   that uses gluetun's network can't publish ports of its own; gluetun already does that (Part 3 step 3).
+
+**Folders**
+
+7. **Appdata (settings, Tidal sign-in):** leave it as `/mnt/user/appdata/tiderip`. Unraid creates the folder.
+8. **Music share:** click the field and pick your music share in the file picker, or type `/mnt/user/music`. This is
+   where downloads are saved; inside TideRip it's called `/music`.
+
+**Optional settings**
+
+9. **Password:** leave it empty, or set one if you want an extra lock on the page.
+10. Leave **UMASK**, **Allowed networks** and **Extra allowed hostnames** as they are.
+
+**Create it**
+
+11. Scroll to the bottom and click **Apply**. A window shows Unraid downloading the image (`Pulling image…`). The
+    first time takes a minute or two.
+12. When it says **"The command finished successfully!"**, click **Done**.
+
+**Check it's working**
+
+13. On the **Docker** tab, TideRip shows as **started** (green icon).
+14. Click the TideRip icon → **Logs**. You should see `TideRip <version> on port 8686 - local network only (…)`.
+    (8686 is the port inside the container; gluetun's host port points to it.)
+15. In your browser, open `http://<your-unraid-ip>:8686`, or the host port you gave gluetun.
+16. In TideRip, open **Settings → Connection & VPN → Check VPN**. It should say **✓ Traffic goes through Mullvad**.
+
+**If Apply shows an error**
+
+| Error | Fix |
+|---|---|
+| `conflicting options: port publishing and the container type network mode` | The Web UI port row is still there. Remove it (step 6) and Apply again. |
+| `cannot join network of a non running container` | Start **gluetun** first, then Apply again. |
+| `No such container: gluetun` | The VPN container has a different name. Use its exact name from the Docker tab (case-sensitive) in step 4. |
+| `pull access denied` / `unauthorized` | The image isn't public yet. Do Part 1 step 3 (set the package to **Public**). |
+| `manifest unknown` | GitHub hasn't finished building the image. Wait for the green ✓ under *Actions* on GitHub, then Apply again. |
 
 > **Without a VPN?** Skip Part 3, and in Part 4b leave Network Type as **Bridge** and keep the Web UI port. Everything
 > else is the same.
