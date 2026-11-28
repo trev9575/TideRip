@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>TideRip</Name>
+  <Repository>ghcr.io/trev9575/tiderip:latest</Repository>
+  <Registry>https://github.com/trev9575/TideRip/pkgs/container/tiderip</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/trev9575/TideRip</Support>
+  <Project>https://github.com/trev9575/TideRip</Project>
+  <Overview>Search, browse and download music from Tidal in your browser (built on streamrip). Suggestions from your Plex library, Fill the gaps, per-song progress. Only reachable from your local network or WireGuard.</Overview>
+  <Category>MediaApp:Music Downloaders:</Category>
+  <WebUI>http://[IP]:[PORT:8686]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/trev9575/TideRip/main/unraid/tiderip.png</Icon>
+  <ExtraParams>--user 99:100</ExtraParams>
+  <PostArgs/>
+  <Requires>A paid Tidal subscription. Recommended: run it behind the gluetun (Mullvad) container — see the install guide.</Requires>
+  <Config Name="Web UI port" Target="8686" Default="8686" Mode="tcp" Description="Port for the web page. If TideRip runs through gluetun, publish this port on the gluetun container instead and remove it here." Type="Port" Display="always" Required="false" Mask="false">8686</Config>
+  <Config Name="Appdata (settings, Tidal sign-in)" Target="/config" Default="/mnt/user/appdata/tiderip" Mode="rw" Description="Settings, your Tidal sign-in, download history and caches." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/tiderip</Config>
+  <Config Name="Music share" Target="/music" Default="/mnt/user/music" Mode="rw" Description="Where downloads are saved (shown as /music inside TideRip). Point it at the share Plex reads." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/music</Config>
+  <Config Name="Password (optional)" Target="TIDERIP_PASSWORD" Default="" Mode="" Description="Optional extra password for the web page. Leave empty for none (access is already limited to your LAN / WireGuard)." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="UMASK" Target="UMASK" Default="000" Mode="" Description="File permission mask for downloads (Unraid default 000)." Type="Variable" Display="advanced" Required="false" Mask="false">000</Config>
+  <Config Name="Allowed networks" Target="TIDERIP_ALLOWED_NETWORKS" Default="127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,::1/128,fc00::/7,fe80::/10" Mode="" Description="Who may open TideRip. Default: private (LAN) ranges, which include Unraid's WireGuard tunnel (10.253.x.x)." Type="Variable" Display="advanced" Required="false" Mask="false">127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,::1/128,fc00::/7,fe80::/10</Config>
+  <Config Name="Extra allowed hostnames" Target="TIDERIP_ALLOWED_HOSTS" Default="" Mode="" Description="Comma-separated hostnames you open TideRip by, if not an IP / single-word name / .local name (e.g. music.home.example)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

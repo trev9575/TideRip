@@ -1,0 +1,745 @@
+/* TideRip web UI — plain JavaScript, no build step. */
+'use strict';
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+const img = (id, size = 320) => (!id ? BLANK : /^https?:/.test(id) ? id : `https://resources.tidal.com/images/${String(id).replaceAll('-', '/')}/${size}x${size}.jpg`);
+const isDz = (d) => String(d?.id || '').startsWith('dz:');
+const srcBadge = (d) => (isDz(d) ? ' <span class="src" title="Found on Deezer — matched to Tidal when it downloads">Deezer</span>' : '');
+document.addEventListener('error', (e) => { const t = e.target; if (t.tagName === 'IMG' && t.src !== BLANK) t.src = BLANK; }, true);
+const artistOf = (it) => it?.artist?.name || (it?.artists || []).map((a) => a.name).join(', ');
+const yearOf = (it) => (it?.releaseDate || it?.streamStartDate || '').slice(0, 4);
+const dur = (s) => { s = +s || 0; const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60; return h ? `${h}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')}` : `${m}:${String(x).padStart(2, '0')}`; };
+const longDur = (s) => { s = +s || 0; return s >= 3600 ? `${Math.floor(s / 3600)} hr ${Math.floor((s % 3600) / 60)} min` : `${Math.floor(s / 60)} min ${s % 60} sec`; };
+const E = (it) => (it?.explicit ? '<span class="e">E</span>' : '');
+const LIVE = /\b(live|unplugged|in concert|on stage)\b/i;
+const COMP = /\b(greatest hits|best of|the very best|collection|anthology|essentials?|hits)\b/i;
+
+const S = {
+  st: null, jobs: {}, current: null, queued: new Set(), openJobs: new Set(),
+  suggest: { for_you: [], new_hot: [], running: false }, sview: 'For you', sorder: 'Best for me', sfilter: '', shide: false,
+  gaps: { artists: [], results: {}, running: false, sel: new Set(), filter: '' },
+  cache: { artist: {}, album: {} }, log: [],
+};
+
+// ------------------------------------------------------------------ API
+async function api(path, opts = {}) {
+  const o = { headers: { 'Content-Type': 'application/json' }, ...opts };
+  if (o.body && typeof o.body === 'object' && !(o.body instanceof Blob) && !(o.body instanceof File)) o.body = JSON.stringify(o.body);
+  const r = await fetch(path, o);
+  let d = null;
+  try { d = await r.json(); } catch { /* not json */ }
+  if (!r.ok) {
+    if (r.status === 401) location.href = '/login';
+    throw new Error(d?.error || (await r.text().catch(() => '')) || r.statusText);
+  }
+  return d;
+}
+function status(t, cls = '') { const el = $('#status'); el.textContent = t; el.className = `small ${cls || 'muted'}`; }
+function toast(text, tag = 'done', onclick) {
+  const t = document.createElement('div');
+  t.className = `toast ${tag}`; t.textContent = text; t.onclick = () => { t.remove(); onclick && onclick(); };
+  $('#toasts').appendChild(t); setTimeout(() => t.remove(), 5000);
+}
+const fail = (e) => { status(e.message || String(e), 'err'); toast(e.message || String(e), 'failed'); };
+
+// ------------------------------------------------------------------ item registry (cards / rows -> data)
+let REG = new Map(), regN = 0;
+const keep = (type, data) => { const k = `i${++regN}`; REG.set(k, [type, data]); return k; };
+const qkey = (type, data) => `${type}:${data?.id}`;
+const isQueued = (type, data) => S.queued.has(qkey(type, data));
+
+async function download(items) {
+  items = items.filter(Boolean);
+  if (!items.length) return status('Select something first.', 'warn');
+  if (!S.st?.logged_in) { toast('Sign in to Tidal first', 'skipped'); return startLogin(); }
+  try {
+    const r = await api('/api/download', { method: 'POST', body: { items } });
+    items.forEach(([t, d]) => S.queued.add(qkey(t, d)));
+    markQueued();
+    if (r.added) toast(`⬇ Added ${r.added} item${r.added > 1 ? 's' : ''} to downloads`, 'done', () => go('#/downloads'));
+    else status('Those are already in the queue.', 'warn');
+  } catch (e) { fail(e); }
+}
+function markQueued() {
+  $$('[data-k]').forEach((el) => {
+    const it = REG.get(el.dataset.k);
+    if (!it || !isQueued(...it)) return;
+    if (el.classList.contains('card')) { const s = $('.s', el); if (s && !s.classList.contains('q')) { s.classList.add('q'); s.textContent = '✓ Queued · ' + s.textContent; } }
+    else el.classList.add('q');
+  });
+}
+
+// ------------------------------------------------------------------ routing
+const go = (h) => { if (location.hash !== h) location.hash = h; else route(); };
+function scrollToId(id) { const el = document.getElementById(id); if (el) el.scrollIntoView({ behavior: 'smooth' }); }
+window.addEventListener('hashchange', route);
+
+async function route() {
+  const h = location.hash || '#/search';
+  const [path, qs] = h.slice(1).split('?');
+  const params = new URLSearchParams(qs || '');
+  const parts = path.split('/').filter(Boolean);
+  REG = new Map(); hideMenu();
+  const page = parts[0] || 'search';
+  $$('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.nav === (['artist', 'album'].includes(page) ? 'search' : page)));
+  $('#main').scrollTop = 0;
+  try {
+    if (page === 'search') return pageSearch(params.get('q') || '');
+    if (page === 'artist') return pageArtist(parts[1]);
+    if (page === 'album') return pageAlbum(parts[1], params.get('t'));
+    if (page === 'foryou') return pageForYou();
+    if (page === 'gaps') return pageGaps();
+    if (page === 'downloads') return pageDownloads();
+    if (page === 'settings') return pageSettings();
+    return pageSearch('');
+  } catch (e) { fail(e); }
+}
+const main = (html) => { $('#main').innerHTML = html; };
+const loading = (t = 'Loading…') => main(`<div class="page"><div class="empty">${esc(t)}</div></div>`);
+
+// ------------------------------------------------------------------ cards & track tables
+function card(type, data, title, sub, image, round = false) {
+  const k = keep(type, data), q = isQueued(type, data);
+  if (isDz(data) && type !== 'artist') sub = `${sub} · Deezer`;
+  return `<div class="card ${round ? 'round' : ''}" data-k="${k}"><div class="img"><img loading="lazy" src="${image}" alt=""><button class="dl" data-dl="${k}" title="Download">⬇</button></div>
+    <div class="t" title="${esc(title)}">${esc(title)}</div><div class="s${q ? ' q' : ''}">${q ? '✓ Queued · ' : ''}${esc(sub)}</div></div>`;
+}
+function trackTable(tracks, { thumbs = false, albumArtist = '', highlight = null, numbers = true } = {}) {
+  const multi = tracks.some((t) => (t.volumeNumber || 1) > 1);
+  const rows = tracks.map((t, i) => {
+    const k = keep('track', t);
+    const na = t.streamReady === false || t.allowStreaming === false;
+    const a = artistOf(t);
+    const no = numbers ? (multi ? `${t.volumeNumber || 1}-${t.trackNumber}` : (t.trackNumber || i + 1)) : i + 1;
+    return `<tr class="r${isQueued('track', t) ? ' q' : ''}${na ? ' na' : ''}${String(t.id) === String(highlight) ? ' sel' : ''}" data-k="${k}">
+      <td class="n">${no}</td>
+      <td><div class="cell">${thumbs ? `<img class="th" loading="lazy" src="${img(t.album?.cover, 160)}" alt="">` : ''}<div><span class="tt">${esc(t.title)}${t.version ? ` (${esc(t.version)})` : ''}</span>${E(t)}
+        ${a && a !== albumArtist ? `<div class="ta">${esc(a)}</div>` : ''}${na ? '<div class="ta">Not available on Tidal in your region</div>' : ''}</div></div></td>
+      ${thumbs ? `<td class="ta">${esc(t.album?.title || '')}</td>` : ''}
+      <td class="x"><button class="rowdl" data-dl="${k}" title="Download this song">⬇</button></td>
+      <td class="d">${dur(t.duration)}</td></tr>`;
+  }).join('');
+  return `<table class="tracks"><thead><tr><th class="n">#</th><th>Title</th>${thumbs ? '<th>Album</th>' : ''}<th class="x"></th><th class="d">⏱</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+function selectedItems(scope = document) {
+  return $$('.sel[data-k]', scope).map((el) => REG.get(el.dataset.k)).filter(Boolean);
+}
+function selButton(id, base = 'Download selected') {
+  return `<button class="pill sm hidden" id="${id}" data-seldl>${base}</button>`;
+}
+function updateSel() {
+  const n = selectedItems($('#main')).length;
+  $$('[data-seldl]').forEach((b) => { b.classList.toggle('hidden', !n); b.textContent = `⬇ Download ${n} selected`; });
+}
+
+let lastClicked = null;
+$('#main') && 0;
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#menu')) hideMenu();
+  const dl = e.target.closest('[data-dl]');
+  if (dl) { e.stopPropagation(); const it = REG.get(dl.dataset.dl); return download([it]); }
+  const seldl = e.target.closest('[data-seldl]');
+  if (seldl) { const items = selectedItems($('#main')); download(items); $$('.sel[data-k]').forEach((x) => x.classList.remove('sel')); return updateSel(); }
+  const c = e.target.closest('.card[data-k]');
+  if (c) {
+    if (e.ctrlKey || e.metaKey || e.shiftKey) { c.classList.toggle('sel'); return updateSel(); }
+    const [t, d] = REG.get(c.dataset.k) || [];
+    return openItem(t, d);
+  }
+  const r = e.target.closest('tr.r[data-k], .li[data-k]');
+  if (r) {
+    const all = $$(`${r.tagName === 'TR' ? 'tr.r' : '.li'}[data-k]`, r.parentElement);
+    if (e.shiftKey && lastClicked && all.includes(lastClicked)) {
+      const [a, b] = [all.indexOf(lastClicked), all.indexOf(r)].sort((x, y) => x - y);
+      all.slice(a, b + 1).forEach((x) => x.classList.add('sel'));
+    } else if (e.ctrlKey || e.metaKey) r.classList.toggle('sel');
+    else { all.forEach((x) => x !== r && x.classList.remove('sel')); r.classList.toggle('sel'); }
+    lastClicked = r; updateSel();
+    if (r.closest('#gaps-artists')) gapsShowMissing();
+  }
+});
+document.addEventListener('dblclick', (e) => {
+  const r = e.target.closest('tr.r[data-k]');
+  if (!r) return;
+  const [t, d] = REG.get(r.dataset.k) || [];
+  if (t === 'track') download([[t, d]]); else openItem(t, d);
+});
+document.addEventListener('contextmenu', (e) => {
+  const el = e.target.closest('[data-k]');
+  if (!el || el.closest('#gaps-artists')) return;
+  e.preventDefault();
+  const items = el.classList.contains('sel') ? selectedItems($('#main')) : [REG.get(el.dataset.k)];
+  showMenu(e.clientX, e.clientY, items);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { $$('.sel[data-k]').forEach((x) => x.classList.remove('sel')); updateSel(); hideMenu(); }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); $('#q').focus(); $('#q').select(); }
+});
+
+function openItem(type, data) {
+  if (!data) return;
+  if (type === 'artist') go(`#/artist/${data.id}`);
+  else if (type === 'album') go(`#/album/${data.id}`);
+  else if (type === 'track' && data.album?.id) go(`#/album/${data.album.id}?t=${data.id}`);
+}
+function showMenu(x, y, items) {
+  const [t, d] = items[0] || [];
+  if (!t) return;
+  const m = $('#menu');
+  const link = isDz(d) ? `https://www.deezer.com/${t}/${String(d.id).slice(3)}` : `https://tidal.com/browse/${t}/${d.id}`;
+  const opts = [[`⬇  Download${items.length > 1 ? ` ${items.length} items` : ''}`, () => download(items)]];
+  if (items.length === 1) {
+    if (t === 'album') opts.push(['Open album', () => openItem('album', d)]);
+    if (t === 'track' && d.album?.id) opts.push(['Go to album', () => openItem('track', d)]);
+    if (t !== 'artist' && d.artist?.id) opts.push(['Go to artist', () => go(`#/artist/${d.artist.id}`)]);
+    if (t === 'artist') opts.push(['Go to artist', () => openItem('artist', d)]);
+    const site = isDz(d) ? 'Deezer' : 'Tidal';
+    opts.push(null, [`Open on ${site}.com`, () => window.open(link, '_blank', 'noopener')],
+      [`Copy ${site} link`, () => navigator.clipboard?.writeText(link).then(() => status('Link copied.'))]);
+  }
+  m.innerHTML = opts.map((o, i) => (o ? `<button data-i="${i}">${esc(o[0])}</button>` : '<hr>')).join('');
+  $$('button', m).forEach((b) => { b.onclick = () => { hideMenu(); opts[+b.dataset.i][1](); }; });
+  m.classList.remove('hidden');
+  m.style.left = `${Math.min(x, innerWidth - 220)}px`; m.style.top = `${Math.min(y, innerHeight - m.offsetHeight - 10)}px`;
+}
+const hideMenu = () => $('#menu').classList.add('hidden');
+
+// ------------------------------------------------------------------ search
+let searchTimer = null, searchSeq = 0;
+$('#q').addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    const q = $('#q').value.trim();
+    const h = `#/search?q=${encodeURIComponent(q)}`;
+    if (location.hash.startsWith('#/search')) { history.replaceState(null, '', h); route(); } else go(h);
+  }, 450);
+});
+$('#q').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(searchTimer); go(`#/search?q=${encodeURIComponent($('#q').value.trim())}`); } });
+
+async function pageSearch(q) {
+  if ($('#q').value.trim() !== q && document.activeElement !== $('#q')) $('#q').value = q;
+  if (!q) return main(`<div class="page"><div class="empty"><div class="big">Find something to download</div>
+    Search for an artist, album or song above. Click a cover to open it, hover and press ⬇ to download it,
+    or Ctrl/Shift-click several and right-click.</div></div>`);
+  const seq = ++searchSeq;
+  status(`Searching Tidal for “${q}”…`);
+  let r;
+  const src = S.st.settings.search_source || 'auto';
+  try { r = await api(`/api/search?q=${encodeURIComponent(q)}&source=${src}`); } catch (e) { return fail(e); }
+  if (seq !== searchSeq) return;
+  const { artists, albums, tracks } = r;
+  if (!artists.length && !albums.length && !tracks.length) return main(`<div class="page"><div class="empty"><div class="big">No results for “${esc(q)}”</div>Check the spelling or try fewer words.</div></div>`);
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  let tk, top;
+  if (artists.length && (norm(artists[0].name) === norm(q) || !albums.length)) [tk, top] = ['artist', artists[0]];
+  else if (albums.length) [tk, top] = ['album', albums[0]];
+  else [tk, top] = ['track', tracks[0]];
+  const topImg = tk === 'artist' ? img(top.picture) : tk === 'album' ? img(top.cover) : img(top.album?.cover);
+  const k = keep(tk, top);
+  const srcBar = `<div class="toolbar" style="margin:6px 0 0"><span class="muted small">Search</span><div class="chips" id="srcchips">${[['auto', 'Auto'], ['tidal', 'Tidal'], ['deezer', 'Deezer']].map(([v, l]) => `<button class="chip${src === v ? ' on' : ''}" data-src="${v}">${l}</button>`).join('')}</div>
+    <span class="dim small">${r.source === 'deezer' ? 'Showing results from Deezer' : 'Showing results from Tidal'}</span></div>
+    ${r.note ? `<div class="note">ⓘ ${esc(r.note)}</div>` : ''}`;
+  main(`<div class="page">${srcBar}
+    <div class="top-row">
+      <div><h2>Top result</h2><div class="topres" data-k="${k}" onclick="openItem(...REG.get('${k}'))">
+        <img class="${tk === 'artist' ? 'round' : ''}" src="${topImg}" alt="">
+        <div class="name">${esc(tk === 'artist' ? top.name : top.title)}</div>
+        <div class="row">${tk !== 'artist' ? `<span class="muted">${esc(artistOf(top))}</span>` : ''}<span class="tag">${tk === 'track' ? 'Song' : tk[0].toUpperCase() + tk.slice(1)}</span></div>
+        <button class="dl" data-dl="${k}" title="Download">⬇</button></div></div>
+      <div>${tracks.length ? `<div class="row" style="justify-content:space-between"><h2>Songs</h2>${selButton('sel-songs')}</div>${trackTable(tracks.slice(0, 5), { thumbs: true, numbers: false })}` : ''}</div>
+    </div>
+    ${artists.length ? `<h2>Artists</h2><div class="grid">${artists.map((a) => card('artist', a, a.name, 'Artist', img(a.picture), true)).join('')}</div>` : ''}
+    ${albums.length ? `<h2>Albums</h2><div class="grid">${albums.map((a) => card('album', a, a.title, `${yearOf(a)} • ${artistOf(a)}`, img(a.cover))).join('')}</div>` : ''}
+    ${tracks.length > 5 ? `<div class="row" style="justify-content:space-between"><h2>More songs</h2>${selButton('sel-more')}</div>${trackTable(tracks.slice(5), { thumbs: true, numbers: false })}` : ''}
+  </div>`);
+  $$('#srcchips .chip').forEach((c) => (c.onclick = async () => { await saveSetting('search_source', c.dataset.src); route(); }));
+  status(`${artists.length} artists, ${albums.length} albums, ${tracks.length} songs for “${q}”${r.source === 'deezer' ? ' (Deezer)' : ''}.`);
+}
+
+// ------------------------------------------------------------------ artist & album pages
+async function pageArtist(id) {
+  let a = S.cache.artist[id];
+  if (!a) { loading(); try { a = S.cache.artist[id] = await api(`/api/artist/${id}`); } catch (e) { return fail(e); } }
+  const seen = new Set();
+  const rel = (a.albums || []).filter((x) => !seen.has(x.id) && seen.add(x.id)).sort((x, y) => (y.releaseDate || '').localeCompare(x.releaseDate || ''));
+  const nAlb = rel.filter((x) => (x.type || 'ALBUM').toUpperCase() === 'ALBUM').length;
+  const k = keep('artist', a);
+  const render = (flt) => {
+    const list = rel.filter((x) => { const t = (x.type || 'ALBUM').toUpperCase(); return flt === 'All' || (flt === 'Albums' ? t === 'ALBUM' : t !== 'ALBUM'); });
+    $('#disco').innerHTML = list.map((x) => card('album', x, x.title, `${yearOf(x)} • ${(x.type || 'Album')[0] + (x.type || 'album').slice(1).toLowerCase()}`, img(x.cover))).join('') || '<div class="muted">Nothing here.</div>';
+    $$('#chips .chip').forEach((c) => c.classList.toggle('on', c.textContent === flt));
+    updateSel();
+  };
+  main(`<div class="hero" style="--tint:#4a4a4a"><img class="round" src="${img(a.picture, 480)}" alt="">
+      <div><div class="kind">Artist${srcBadge(a)}</div><div class="title${(a.name || '').length > 24 ? ' long' : ''}">${esc(a.name)}</div>
+      <div class="meta">${nAlb} albums • ${rel.length - nAlb} EPs &amp; singles</div></div></div>
+    <div class="actions"><button class="pill primary" ${rel.length ? '' : 'disabled'} onclick="confirm('Download all ${rel.length} releases by ' + ${JSON.stringify(JSON.stringify(a.name))} + '?') && download([REG.get('${k}')])">⬇ Download everything</button>
+      ${selButton('sel-alb')}<span class="dim small">Tip: Ctrl/Shift-click covers to pick several</span></div>
+    <div class="page"><div class="row" style="margin:18px 0 14px"><h2 style="margin:0">Discography</h2>
+      <div class="chips" id="chips">${['All', 'Albums', 'EPs & Singles'].map((c) => `<button class="chip">${esc(c)}</button>`).join('')}</div></div>
+      <div class="grid" id="disco"></div></div>`);
+  $$('#chips .chip').forEach((c) => (c.onclick = () => render(c.textContent)));
+  render('All');
+}
+
+async function pageAlbum(id, highlight) {
+  let a = S.cache.album[id];
+  if (!a) { loading(); try { a = S.cache.album[id] = await api(`/api/album/${id}`); } catch (e) { return fail(e); } }
+  const tracks = a.tracks || [];
+  const bad = tracks.filter((t) => t.streamReady === false || t.allowStreaming === false).length;
+  const k = keep('album', a);
+  const typ = (a.type || 'ALBUM').toUpperCase() === 'EP' ? 'EP' : (a.type || 'Album')[0] + (a.type || 'album').slice(1).toLowerCase();
+  main(`<div class="hero" style="--tint:#3d3d3d"><img src="${img(a.cover, 640)}" alt="">
+      <div><div class="kind">${esc(typ)}${srcBadge(a)}</div><div class="title${(a.title || '').length > 26 ? ' long' : ''}">${esc(a.title)}</div>
+      <div class="meta"><a href="#/artist/${a.artist?.id || ''}">${esc(artistOf(a))}</a> • ${yearOf(a)} • ${a.numberOfTracks || tracks.length} songs, ${longDur(a.duration)}${bad ? ` • <span class="warn">${bad} unavailable in your region</span>` : ''}</div></div></div>
+    <div class="actions"><button class="pill primary" onclick="download([REG.get('${k}')])">⬇ Download album</button>${selButton('sel-trk')}
+      <span class="dim small">Double-click a song (or hover ⬇) to download just that one</span>
+      <span class="grow"></span>${isDz(a) ? `<span class="dim small">Found on Deezer — matched to Tidal by barcode when it downloads</span>`
+        : `<a class="pill sm" href="https://tidal.com/browse/album/${a.id}" target="_blank" rel="noopener">Open on Tidal.com</a>`}</div>
+    <div class="page">${trackTable(tracks, { albumArtist: artistOf(a), highlight })}</div>`);
+  if (highlight) setTimeout(() => $('tr.sel')?.scrollIntoView({ block: 'center' }), 50);
+  updateSel();
+}
+
+// ------------------------------------------------------------------ For you
+async function pageForYou() {
+  const st = S.st.settings, lib = S.st.library;
+  main(`<div class="page"><h1>Albums you might like</h1>
+    <div class="sub">Based on the artists in your library${st.use_plays !== false && lib.kind === 'plex' ? ' — weighted by what you actually play on Plex' : ''}. Your library is only read, never changed.</div>
+    <div class="box"><div class="row"><b>Library:</b> <span>${esc(lib.text)}</span><a class="pill sm" href="#/settings" onclick="setTimeout(()=>scrollToId('library'),50)">Change</a>
+      <span class="grow"></span><button class="pill primary" id="sbtn" onclick="runSuggest()">✦ Find suggestions</button></div>
+      <details style="margin-top:10px"><summary class="muted small" style="cursor:pointer">Options</summary><div class="form" id="sopts">
+        <label>Starting artists</label><div class="row"><input type="number" data-s="seeds" min="5" max="200" value="${st.seeds ?? 30}"> your top artists, checking up to <input type="number" data-s="similar" min="10" max="300" value="${st.similar ?? 60}"> similar artists</div>
+        <label>Include</label><div><label class="check"><input type="checkbox" data-s="inc_eps" ${st.inc_eps ? 'checked' : ''}> EPs &amp; singles</label>
+          <label class="check"><input type="checkbox" data-s="inc_own" ${st.inc_own ? 'checked' : ''}> Missing albums by artists I already have</label>
+          <label class="check"><input type="checkbox" data-s="use_plays" ${st.use_plays !== false ? 'checked' : ''}> Weight by what I actually play (Plex server only)</label></div>
+        <label>New &amp; Hot</label><div class="row">Released in the last <input type="number" data-s="new_days" min="7" max="730" value="${st.new_days ?? 90}"> days
+          <label class="check"><input type="checkbox" data-s="new_singles" ${st.new_singles !== false ? 'checked' : ''}> include new singles &amp; EPs</label></div></div></details>
+      <div class="progress"><div id="sprog"></div></div><div id="sstat" class="small muted"></div></div>
+    <div class="toolbar"><div class="chips" id="sview">${['For you', 'New & Hot'].map((c) => `<button class="chip">${c}</button>`).join('')}</div>
+      <span class="dim">|</span><div class="chips" id="sorder">${['Best for me', 'Most popular'].map((c) => `<button class="chip">${c}</button>`).join('')}</div>
+      <input id="sfilter" placeholder="Filter…" value="${esc(S.sfilter)}" style="width:200px">
+      <label class="check"><input type="checkbox" id="shide" ${S.shide ? 'checked' : ''}> Hide ones I've queued</label>
+      <span class="grow"></span>${selButton('sel-sugg')}</div>
+    <div id="slist"></div></div>`);
+  $$('#sopts [data-s]').forEach((el) => (el.onchange = () => saveSetting(el.dataset.s, el.type === 'checkbox' ? el.checked : +el.value)));
+  $$('#sview .chip').forEach((c) => (c.onclick = () => { S.sview = c.textContent; renderSuggest(); }));
+  $$('#sorder .chip').forEach((c) => (c.onclick = () => { S.sorder = c.textContent; renderSuggest(); }));
+  $('#sfilter').oninput = (e) => { S.sfilter = e.target.value; renderSuggest(); };
+  $('#shide').onchange = (e) => { S.shide = e.target.checked; renderSuggest(); };
+  if (S.suggest.running) { $('#sbtn').disabled = true; $('#sbtn').textContent = 'Working…'; }
+  renderSuggest();
+}
+function renderSuggest() {
+  const el = $('#slist');
+  if (!el) return;
+  $$('#sview .chip').forEach((c) => { c.classList.toggle('on', c.textContent === S.sview); const n = (c.textContent === 'For you' ? S.suggest.for_you : S.suggest.new_hot).length; c.dataset.n = n; });
+  $$('#sorder .chip').forEach((c) => c.classList.toggle('on', c.textContent === S.sorder));
+  const hot = S.sview === 'New & Hot';
+  let data = (hot ? S.suggest.new_hot : S.suggest.for_you).map((s, i) => ({ ...s, rank: i + 1 }));
+  if (!data.length) { el.innerHTML = `<div class="empty">${S.suggest.running ? 'Looking for music you might like… this usually takes 1–3 minutes.' : 'No suggestions yet — click ✦ Find suggestions.'}</div>`; return; }
+  if (S.sorder === 'Most popular') data.sort((a, b) => b.popularity - a.popularity);
+  const f = S.sfilter.trim().toLowerCase();
+  if (f) data = data.filter((s) => `${s.album.title} ${artistOf(s.album)} ${s.because.join(' ')}`.toLowerCase().includes(f));
+  if (S.shide) data = data.filter((s) => !isQueued('album', s.album));
+  const recent = new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10);
+  el.innerHTML = `<table class="tracks"><thead><tr><th class="n">#</th><th>Album</th><th>${hot ? 'Released' : 'Year'}</th><th>Type</th><th>Match</th><th>Popularity</th><th>${hot ? 'Why' : 'Because you have'}</th><th class="x"></th></tr></thead><tbody>${
+    data.slice(0, 400).map((s) => {
+      const a = s.album, k = keep('album', a), d = (a.releaseDate || '').slice(0, 10);
+      return `<tr class="r${isQueued('album', a) ? ' q' : ''}" data-k="${k}"><td class="n">${s.rank}</td>
+        <td><div class="cell"><img class="th" loading="lazy" src="${img(a.cover, 160)}" alt=""><div><span class="tt">${hot && d >= recent ? '🆕 ' : ''}${esc(a.title)}</span>${E(a)}<div class="ta">${esc(artistOf(a))}</div></div></div></td>
+        <td class="ta">${hot ? d : yearOf(a)}</td><td class="ta">${esc((a.type || 'Album').toLowerCase())}</td><td class="ta">${s.match}%</td><td class="ta">${s.popularity}</td>
+        <td class="ta">${esc(s.because.slice(0, 3).join(', '))}${s.because.length > 3 ? '…' : ''}</td>
+        <td class="x"><button class="rowdl" data-dl="${k}" title="Download">⬇</button></td></tr>`;
+    }).join('')}</tbody></table>`;
+  updateSel();
+}
+async function runSuggest() {
+  try {
+    await api('/api/suggest', { method: 'POST' });
+    S.suggest.running = true;
+    if ($('#sbtn')) { $('#sbtn').disabled = true; $('#sbtn').textContent = 'Working…'; }
+    renderSuggest();
+  } catch (e) { fail(e); }
+}
+
+// ------------------------------------------------------------------ Fill the gaps
+const gapOpts = () => ({ eps: !!S.st.settings.gaps_eps, live: S.st.settings.gaps_live !== false, comp: S.st.settings.gaps_comp !== false });
+function gapVisible(res) {
+  const o = gapOpts();
+  return (res?.missing || []).filter((r) => {
+    const t = r.title || '', typ = (r.type || 'ALBUM').toUpperCase();
+    if (!o.eps && (typ === 'EP' || typ === 'SINGLE')) return false;
+    if (o.live && LIVE.test(t)) return false;
+    if (o.comp && (COMP.test(t) || typ === 'COMPILATION')) return false;
+    return true;
+  });
+}
+async function pageGaps() {
+  const st = S.st.settings;
+  main(`<div class="page"><h1>Fill the gaps</h1><div class="sub">Albums by artists you already have that aren't in your library yet.</div>
+    <div class="box"><div class="row"><b>Library:</b> <span>${esc(S.st.library.text)}</span><a class="pill sm" href="#/settings" onclick="setTimeout(()=>scrollToId('library'),50)">Change</a></div>
+      <div class="row" style="margin-top:12px"><button class="pill primary sm" id="gtop">⌕ Check my top</button><input type="number" id="gn" min="5" max="3000" value="${st.gaps_top ?? 50}"> artists
+        <button class="pill sm" id="gsel">Check selected artists</button><button class="pill sm hidden" id="gstop">■ Stop</button>
+        <span class="grow"></span>
+        <label class="check"><input type="checkbox" data-g="gaps_eps" ${st.gaps_eps ? 'checked' : ''}> EPs &amp; singles</label>
+        <label class="check"><input type="checkbox" data-g="gaps_live" ${st.gaps_live !== false ? 'checked' : ''}> Hide live albums</label>
+        <label class="check"><input type="checkbox" data-g="gaps_comp" ${st.gaps_comp !== false ? 'checked' : ''}> Hide hits / compilations</label></div>
+      <div class="progress"><div id="gprog"></div></div><div id="gstat" class="small muted"></div></div>
+    <div class="split"><div><div class="row" style="justify-content:space-between;margin-bottom:8px"><b>Your artists</b><input id="gfilter" placeholder="Filter…" style="width:160px" value="${esc(S.gaps.filter)}"></div>
+        <div class="list" id="gaps-artists"></div></div>
+      <div><div class="row" style="justify-content:space-between;margin-bottom:8px"><b id="gright">Missing albums</b>
+        <div class="row">${selButton('sel-gaps')}<button class="pill sm" id="gall">⬇ Download everything missing</button></div></div>
+        <div class="list" id="gaps-missing"><div class="empty" style="padding:30px">Pick one or more artists on the left.</div></div></div></div></div>`);
+  $('#gtop').onclick = () => gapsScan({ top: +$('#gn').value || 50 });
+  $('#gn').onchange = (e) => saveSetting('gaps_top', +e.target.value);
+  $('#gsel').onclick = () => { const a = [...S.gaps.sel]; if (!a.length) return status('Select artists on the left first (Ctrl/Shift-click).', 'warn'); gapsScan({ artists: a }); };
+  $('#gstop').onclick = () => api('/api/gaps/stop', { method: 'POST' });
+  $('#gall').onclick = gapsDownloadAll;
+  $('#gfilter').oninput = (e) => { S.gaps.filter = e.target.value; gapsRenderArtists(); };
+  $$('[data-g]').forEach((el) => (el.onchange = async () => { await saveSetting(el.dataset.g, el.checked); gapsRenderArtists(); gapsShowMissing(); }));
+  gapsButtons();
+  if (!S.gaps.artists.length && S.st.library.kind) {
+    $('#gstat').textContent = 'Reading your library…';
+    try { const r = await api('/api/gaps/load', { method: 'POST' }); S.gaps.artists = r.artists; $('#gstat').textContent = `Your library: ${r.artists.length} artists. Choose how many to check, or select artists and check those.`; }
+    catch (e) { $('#gstat').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  } else if (!S.st.library.kind) $('#gstat').innerHTML = 'Connect your library in <a href="#/settings" style="text-decoration:underline">Settings</a> first.';
+  gapsRenderArtists(); gapsShowMissing();
+}
+function gapsButtons() {
+  if (!$('#gtop')) return;
+  $('#gtop').disabled = S.gaps.running; $('#gsel').disabled = S.gaps.running;
+  $('#gstop').classList.toggle('hidden', !S.gaps.running);
+  const total = Object.values(S.gaps.results).reduce((n, r) => n + (r.status === 'ok' ? gapVisible(r).length : 0), 0);
+  $('#gall').textContent = `⬇ Download everything missing${total ? ` (${total})` : ''}`;
+}
+function gapsRenderArtists() {
+  const el = $('#gaps-artists');
+  if (!el) return;
+  const f = S.gaps.filter.trim().toLowerCase();
+  const rows = S.gaps.artists.filter((a) => !f || a.artist.toLowerCase().includes(f));
+  if (!rows.length) { el.innerHTML = `<div class="empty" style="padding:30px">${S.gaps.artists.length ? 'No match.' : 'Your artists will appear here.'}</div>`; return; }
+  el.innerHTML = rows.map((a) => {
+    const r = S.gaps.results[a.artist];
+    let b = '<span class="badge">not checked</span>';
+    if (r) b = r.status !== 'ok' ? `<span class="badge">${r.status.includes('not found') ? 'not on Tidal' : 'error'}</span>`
+      : (gapVisible(r).length ? `<span class="badge miss">${gapVisible(r).length} missing</span>` : '<span class="badge ok">✓ complete</span>');
+    const k = keep('gapartist', a.artist);
+    return `<div class="li${S.gaps.sel.has(a.artist) ? ' sel' : ''}" data-k="${k}" data-artist="${esc(a.artist)}"><span class="nm">${esc(a.artist)}</span><span class="dim small">${a.owned}</span>${b}</div>`;
+  }).join('');
+}
+function gapsShowMissing() {
+  const el = $('#gaps-missing');
+  if (!el) return;
+  S.gaps.sel = new Set($$('#gaps-artists .li.sel').map((x) => x.dataset.artist));
+  const names = [...S.gaps.sel];
+  if (!names.length) { el.innerHTML = '<div class="empty" style="padding:30px">Pick one or more artists on the left.</div>'; $('#gright').textContent = 'Missing albums'; return; }
+  const rows = names.flatMap((n) => gapVisible(S.gaps.results[n]).map((r) => ({ ...r, _artist: n })));
+  $('#gright').textContent = `Missing from your library — ${names.length === 1 ? names[0] : `${names.length} artists`}${rows.length ? ` (${rows.length})` : ''}`;
+  if (!rows.length) { el.innerHTML = `<div class="empty" style="padding:30px">${names.some((n) => !S.gaps.results[n]) ? 'Not checked yet — press “Check selected artists”.' : 'Nothing missing — you have them all ✓'}</div>`; return; }
+  el.innerHTML = `<table class="tracks"><thead><tr><th>Album</th><th>Year</th><th>Type</th><th>Songs</th><th>Pop.</th><th class="x"></th></tr></thead><tbody>${rows.map((r) => {
+    const k = keep('album', r);
+    return `<tr class="r${isQueued('album', r) ? ' q' : ''}" data-k="${k}"><td><div class="cell"><img class="th" loading="lazy" src="${img(r.cover, 160)}" alt=""><div><span class="tt">${esc(r.title)}</span>${E(r)}<div class="ta">${esc(artistOf(r) || r._artist)}</div></div></div></td>
+      <td class="ta">${yearOf(r)}</td><td class="ta">${esc((r.type || 'album').toLowerCase())}</td><td class="ta">${r.numberOfTracks || ''}</td><td class="ta">${r.popularity ?? ''}</td>
+      <td class="x"><button class="rowdl" data-dl="${k}" title="Download">⬇</button></td></tr>`;
+  }).join('')}</tbody></table>`;
+  updateSel();
+}
+async function gapsScan(body) {
+  const o = gapOpts();
+  try {
+    const r = await api('/api/gaps/scan', { method: 'POST', body: { ...body, eps: o.eps, hide_live: o.live, hide_comp: o.comp } });
+    S.gaps.running = true; gapsButtons();
+    $('#gstat').textContent = `Checking ${r.count} artists on Tidal… (about ${Math.max(1, Math.round(r.count * 2.2 / 60))} min the first time; re-checks within 3 days are instant)`;
+  } catch (e) { fail(e); }
+}
+function gapsDownloadAll() {
+  const albums = Object.values(S.gaps.results).filter((r) => r.status === 'ok').flatMap(gapVisible).filter((a) => !isQueued('album', a));
+  if (!albums.length) return status('Nothing missing to download (or it is all queued already).', 'warn');
+  const songs = albums.reduce((n, a) => n + (+a.numberOfTracks || 0), 0);
+  if (confirm(`Download ${albums.length} missing albums (${songs} songs)?\n\nThis can be a lot of music.`)) download(albums.map((a) => ['album', a]));
+}
+
+// ------------------------------------------------------------------ Downloads
+function jobHTML(j) {
+  const open = S.openJobs.has(j.id) || (j.status === 'Downloading…' && !S.openJobs.has('closed:' + j.id));
+  let lastAlbum = null;
+  const tracks = j.tracks.map((t) => {
+    const head = j.type === 'artist' && t.album_title && t.album !== lastAlbum ? `<div class="album-h">💿 ${esc(t.album_title)}</div>` : '';
+    lastAlbum = t.album;
+    return `${head}<div class="trk"><span class="no">${esc(t.no)}</span><span class="nm" title="${esc(t.title)}">${esc(t.title)}</span>
+      <div class="mini"><div style="width:${Math.round((t.frac || 0) * 100)}%"></div></div><span class="sp tiny muted">${t.speed ? (t.speed / 1e6).toFixed(1) + ' MB/s' : ''}</span>
+      <span class="small t-${t.tag}">${esc(t.text)}</span></div>`;
+  }).join('');
+  const sub = j.status === 'Downloading…' && j.total ? `Downloading… ${j.good}/${j.total} songs done` : j.text;
+  return `<div class="job${open ? ' open' : ''}" id="job-${j.id}"><div class="jh" onclick="toggleJob('${j.id}')">
+      <span class="caret">${j.tracks.length ? '▶' : ''}</span><img class="${j.round ? 'round' : ''}" src="${img(j.cover, 160)}" alt="">
+      <div style="min-width:0"><div class="lbl">${esc(j.label)}</div><div class="st t-${j.tag}">${esc(sub)}</div></div>
+      <div class="jp"><div class="mini"><div style="width:${Math.round(j.frac * 100)}%"></div></div><div class="tiny muted" style="margin-top:4px">${Math.round(j.frac * 100)}%${j.speed ? ` • ${(j.speed / 1e6).toFixed(1)} MB/s` : ''}</div></div>
+      <div style="text-align:right">${j.status === 'Queued' ? `<button class="ghost" onclick="event.stopPropagation(); removeJob('${j.id}')">✕ Remove</button>` : `<span class="tiny muted">${esc(j.type)}</span>`}</div></div>
+    <div class="tl">${tracks}</div></div>`;
+}
+function toggleJob(id) {
+  const el = $(`#job-${id}`);
+  if (!el) return;
+  const open = !el.classList.contains('open');
+  el.classList.toggle('open', open);
+  if (open) { S.openJobs.add(id); S.openJobs.delete('closed:' + id); } else { S.openJobs.delete(id); S.openJobs.add('closed:' + id); }
+}
+function pageDownloads() {
+  const jobs = Object.values(S.jobs).sort((a, b) => a.added - b.added);
+  main(`<div class="page"><h1>Downloads</h1><div class="sub">Each item downloads in its own background process, with automatic retries. Click an item to see every song.</div>
+    <div class="toolbar"><button class="pill sm" onclick="stopCurrent()">■ Stop current download</button><button class="pill sm" onclick="clearFinished()">Clear finished</button></div>
+    <div id="jobs">${jobs.map(jobHTML).join('') || '<div class="empty">Nothing queued yet. Find something on the Search, For you or Fill the gaps pages and press ⬇.</div>'}</div>
+    <details style="margin-top:20px"><summary class="muted small" style="cursor:pointer">Details (log)</summary><div id="log">${S.log.map((l) => esc(l.line)).join('\n')}</div></details></div>`);
+}
+function renderJob(j) {
+  const el = $(`#job-${j.id}`);
+  if (el) el.outerHTML = jobHTML(j);
+  else if ($('#jobs')) { if (!$('#jobs .job')) $('#jobs').innerHTML = ''; $('#jobs').insertAdjacentHTML('beforeend', jobHTML(j)); }
+}
+async function removeJob(id) { try { await api('/api/jobs/remove', { method: 'POST', body: { ids: [id] } }); } catch (e) { fail(e); } }
+async function clearFinished() { try { await api('/api/jobs/clear', { method: 'POST' }); } catch (e) { fail(e); } }
+async function stopCurrent() {
+  const j = S.jobs[S.current];
+  if (!j) return status('Nothing is downloading right now.');
+  if (confirm(`Stop downloading “${j.label}”?\nSongs that already finished are kept.`)) api('/api/jobs/stop', { method: 'POST' }).catch(fail);
+}
+function updateNow() {
+  const j = S.jobs[S.current];
+  const waiting = Object.values(S.jobs).filter((x) => x.status === 'Queued').length;
+  const active = Object.values(S.jobs).filter((x) => ['Queued', 'Downloading…'].includes(x.status)).length;
+  $('#nav-count').textContent = active || '';
+  if (!j) {
+    $('#now-title').textContent = 'Nothing downloading';
+    $('#now-sub').textContent = waiting ? `${waiting} waiting in the queue` : 'Pick an album and press ⬇';
+    $('#now-state').textContent = ''; $('#now-left').textContent = ''; $('#now-right').textContent = '';
+    $('#now-bar').style.width = '0'; $('#now-img').src = BLANK; return;
+  }
+  const act = j.tracks.filter((t) => ['downloading', 'saving'].includes(t.state) || String(t.state).startsWith('retry'));
+  $('#now-title').textContent = j.label;
+  $('#now-sub').textContent = act.length ? act[0].title + (act.length > 1 ? `  (+${act.length - 1} more)` : '') : (j.total ? 'Finishing up…' : 'Getting ready…');
+  $('#now-state').textContent = j.speed ? `Downloading • ${(j.speed / 1e6).toFixed(1)} MB/s` : 'Downloading';
+  $('#now-left').textContent = j.total ? `${j.good}/${j.total} songs` : '';
+  $('#now-right').textContent = `${Math.round(j.frac * 100)}%${waiting ? ` • ${waiting} queued` : ''}`;
+  $('#now-bar').style.width = `${Math.round(j.frac * 100)}%`;
+  const src = img(j.cover, 160);
+  if ($('#now-img').getAttribute('src') !== src) $('#now-img').src = src;
+  $('#now-img').style.borderRadius = j.round ? '50%' : '4px';
+}
+
+// ------------------------------------------------------------------ Settings
+async function saveSetting(k, v) {
+  try { await api('/api/settings', { method: 'POST', body: { [k]: v } }); S.st.settings[k] = v; sidebar(); } catch (e) { fail(e); }
+}
+function pageSettings() {
+  const st = S.st, s = st.settings, n = st.naming;
+  main(`<div class="page"><h1>Settings</h1><div class="sub">TideRip ${esc(st.version)} <span id="upd"></span></div>
+    <div class="box"><h3>Tidal account</h3>
+      ${st.logged_in ? '<div class="ok">● Signed in to Tidal</div><div class="row" style="margin-top:10px"><button class="pill sm" onclick="logout()">Sign out</button></div>'
+        : '<div class="muted">A paid Tidal subscription is required.</div><div class="row" style="margin-top:10px"><button class="pill primary sm" onclick="startLogin()">Log in to Tidal</button></div>'}
+      <div id="login-box"></div></div>
+    <div class="box"><h3>Downloads</h3><div class="form">
+      <label>Save music to</label><div class="row"><input id="folder" value="${esc(s.folder || st.music_dir)}" style="flex:1"><button class="pill sm" onclick="saveSetting('folder', $('#folder').value).then(()=>toast('Saved'))">Save</button></div>
+      <label></label><div class="dim small">A path inside the container. <code>${esc(st.music_dir)}</code> is the music share you mapped in Unraid.</div>
+      <label>Audio quality</label><select id="quality">${st.qualities.map((q) => `<option value="${q.value}" ${+s.quality === q.value ? 'selected' : ''}>${esc(q.label)}</option>`).join('')}</select>
+      <label>Options</label><div>
+        <label class="check"><input type="checkbox" data-s="skip_history" ${s.skip_history !== false ? 'checked' : ''}> Skip songs I've already downloaded</label>
+        <label class="check"><input type="checkbox" data-s="find_alternates" ${s.find_alternates !== false ? 'checked' : ''}> If a song isn't available, download another version of it</label>
+        <label class="check"><input type="checkbox" data-s="source_subdirs" ${s.source_subdirs ? 'checked' : ''}> Put downloads in a “Tidal” sub-folder</label></div></div></div>
+    <div class="box" id="naming"><h3>File &amp; folder names</h3><div class="muted small">Use / in the folder pattern for sub-folders. Click a tag to insert it.</div><div class="form">
+      <label>Preset</label><select id="npreset"><option value="">Custom</option>${n.presets.map((p, i) => `<option value="${i}">${esc(p.name)}</option>`).join('')}</select>
+      <label>Folder pattern</label><div><input id="nfolder" value="${esc(n.folder)}" style="width:100%"><div style="margin-top:6px">${n.folder_keys.map((k) => `<button class="tagbtn" data-ins="nfolder" data-tag="{${k}}">${k}</button>`).join('')}</div></div>
+      <label>File name pattern</label><div><input id="ntrack" value="${esc(n.track)}" style="width:100%"><div style="margin-top:6px">${n.track_keys.map((k) => `<button class="tagbtn" data-ins="ntrack" data-tag="${k === 'tracknumber' ? '{tracknumber:02}' : `{${k}}`}">${k}</button>`).join('')}</div></div>
+      <label>Options</label><div><label class="check"><input type="checkbox" id="ndisc" ${n.disc ? 'checked' : ''}> Multi-disc albums in “Disc 1”, “Disc 2” folders</label>
+        <label class="check"><input type="checkbox" id="nsingles" ${n.singles ? 'checked' : ''}> Give single songs their own album folder</label>
+        <label class="check"><input type="checkbox" id="nascii" ${n.ascii ? 'checked' : ''}> Plain English letters only</label></div>
+      <label>Preview</label><div class="mono" id="nprev"></div>
+      <label></label><div><button class="pill primary sm" id="nsave">Save naming</button></div></div></div>
+    <div class="box" id="library"><h3>Your library</h3><div class="muted small">Used by For you and Fill the gaps. Currently: <b>${esc(st.library.text)}</b></div>
+      <h4 style="margin:18px 0 0">Plex server <span class="dim small">(read-only — TideRip never changes anything on Plex)</span></h4><div class="form">
+        <label>Server address</label><input id="purl" value="${esc(s.plex_url || 'http://' + location.hostname + ':32400')}">
+        <label>Plex token</label><div class="row"><input id="ptoken" type="password" placeholder="${st.plex_token_set ? '(saved — leave empty to keep)' : 'X-Plex-Token'}" style="flex:1"><button class="pill sm" id="ptest">Test connection</button></div>
+        <label></label><div class="dim small">Find it in Plex Web: any album → ⋯ → Get Info → View XML → the <code>X-Plex-Token=…</code> part of the address.</div>
+        <label>Music library</label><div class="row"><select id="psec" disabled><option>Test the connection first</option></select><button class="pill primary sm" id="psave" disabled>Use this library</button></div>
+        <label></label><div id="pmsg" class="small"></div></div>
+      <h4 style="margin:22px 0 8px">…or a Plex library export (.csv)</h4>
+      <div class="drop" id="drop">⤓ Drop the export here, or click to choose it<input type="file" id="file" accept=".csv,.tsv,.txt" hidden></div>
+      <h4 style="margin:22px 0 0">…or a music folder</h4><div class="form"><label>Folder in the container</label><div class="row"><input id="lfolder" value="${esc(s.library_kind === 'folder' ? s.library_path : st.music_dir)}" style="flex:1"><button class="pill sm" id="lsave">Use this folder</button></div></div></div>
+    <div class="box"><h3>Connection &amp; VPN</h3><div class="muted small">Shows the public address Tidal sees. If you run TideRip behind the Mullvad (gluetun) container, this should say “through Mullvad”.</div>
+      <div class="row" style="margin-top:10px"><button class="pill sm" id="netbtn">Check VPN</button><span id="netres" class="small"></span></div></div>
+    <div class="box"><h3>Updates</h3><div class="muted small">TideRip runs as a Docker container. When a new version is published, Unraid shows “update ready” on the Docker tab — click it and choose <b>apply update</b>. Your settings and sign-in are kept.</div></div></div>`);
+  $('#quality').onchange = (e) => saveSetting('quality', +e.target.value);
+  $$('.box [data-s]').forEach((el) => (el.onchange = () => saveSetting(el.dataset.s, el.checked)));
+  // naming
+  let pt = null;
+  const prev = () => { clearTimeout(pt); pt = setTimeout(async () => {
+    const r = await api('/api/naming/preview', { method: 'POST', body: { folder: $('#nfolder').value, track: $('#ntrack').value } });
+    $('#nprev').textContent = r.error ? `✗ ${r.error}` : r.path; $('#nprev').className = `mono ${r.error ? 'err' : 'ok'}`; $('#nsave').disabled = !!r.error;
+    const i = n.presets.findIndex((p) => p.folder === $('#nfolder').value && p.track === $('#ntrack').value); $('#npreset').value = i >= 0 ? i : '';
+  }, 200); };
+  $('#npreset').onchange = (e) => { const p = n.presets[e.target.value]; if (p) { $('#nfolder').value = p.folder; $('#ntrack').value = p.track; prev(); } };
+  ['#nfolder', '#ntrack'].forEach((s2) => ($(s2).oninput = prev));
+  $$('[data-ins]').forEach((b) => (b.onclick = () => { const inp = $('#' + b.dataset.ins); const p = inp.selectionStart ?? inp.value.length; inp.value = inp.value.slice(0, p) + b.dataset.tag + inp.value.slice(p); inp.focus(); prev(); }));
+  $('#nsave').onclick = async () => {
+    try { await api('/api/naming', { method: 'POST', body: { folder: $('#nfolder').value, track: $('#ntrack').value, disc: $('#ndisc').checked, singles: $('#nsingles').checked, ascii: $('#nascii').checked } });
+      Object.assign(S.st.naming, { folder: $('#nfolder').value, track: $('#ntrack').value }); toast('File naming saved'); } catch (e) { fail(e); }
+  };
+  prev();
+  // plex
+  let plexInfo = null;
+  $('#ptest').onclick = async () => {
+    $('#pmsg').textContent = 'Connecting…'; $('#pmsg').className = 'small muted';
+    try {
+      plexInfo = await api('/api/plex/test', { method: 'POST', body: { url: $('#purl').value, token: $('#ptoken').value } });
+      $('#psec').innerHTML = plexInfo.sections.map((x) => `<option value="${esc(x.key)}">${esc(x.title)}</option>`).join('') || '<option>No music libraries</option>';
+      $('#psec').disabled = !plexInfo.sections.length; $('#psave').disabled = !plexInfo.sections.length;
+      $('#pmsg').textContent = `✓ Connected to “${plexInfo.name}” — ${plexInfo.sections.length} music librar${plexInfo.sections.length === 1 ? 'y' : 'ies'}`; $('#pmsg').className = 'small ok';
+    } catch (e) { $('#pmsg').textContent = '✗ ' + e.message; $('#pmsg').className = 'small err'; }
+  };
+  $('#psave').onclick = async () => {
+    const sel = $('#psec');
+    try { const r = await api('/api/plex/save', { method: 'POST', body: { url: $('#purl').value, token: $('#ptoken').value, section: sel.value, section_title: sel.options[sel.selectedIndex].text, name: plexInfo?.name || 'Plex' } });
+      S.st.library = r.library; S.st.settings.library_kind = 'plex'; S.gaps.artists = []; sidebar(); toast('✓ Using your Plex library'); pageSettings(); } catch (e) { fail(e); }
+  };
+  if (st.plex_token_set && s.plex_url) $('#ptest').click();
+  // export upload
+  const drop = $('#drop');
+  drop.onclick = () => $('#file').click();
+  $('#file').onchange = (e) => e.target.files[0] && uploadLibrary(e.target.files[0]);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); e.dataTransfer.files[0] && uploadLibrary(e.dataTransfer.files[0]); };
+  $('#lsave').onclick = async () => {
+    try { const r = await api('/api/library/folder', { method: 'POST', body: { path: $('#lfolder').value } }); S.st.library = r.library; S.gaps.artists = []; sidebar(); toast('✓ Using that music folder'); pageSettings(); } catch (e) { fail(e); }
+  };
+  $('#netbtn').onclick = async () => {
+    $('#netres').textContent = 'Checking…'; $('#netres').className = 'small muted';
+    try {
+      const r = await api('/api/netcheck');
+      $('#netres').innerHTML = r.mullvad ? `<span class="ok">✓ Traffic goes through Mullvad</span> — ${esc(r.ip)} (${esc(r.city || '')}, ${esc(r.country || '')}${r.server ? `, ${esc(r.server)}` : ''})`
+        : `<span class="warn">⚠ Not using Mullvad</span> — Tidal sees ${esc(r.ip)} (${esc(r.country || '')})`;
+    } catch (e) { $('#netres').innerHTML = `<span class="err">✗ ${esc(e.message)}</span>`; }
+  };
+  checkUpdate();
+}
+async function uploadLibrary(file) {
+  $('#drop').textContent = `Uploading ${file.name}…`;
+  try {
+    const r = await fetch('/api/library/upload', { method: 'POST', body: file, headers: { 'X-Filename': file.name } });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Upload failed');
+    S.st.library = d.library; S.gaps.artists = []; sidebar();
+    toast(`✓ Library loaded: ${d.artists} artists, ${d.albums} albums`); pageSettings();
+  } catch (e) { fail(e); $('#drop').textContent = '⤓ Drop the export here, or click to choose it'; }
+}
+async function checkUpdate() {
+  const v = S.st.version;
+  if (!v || v === 'dev') return;
+  try {
+    const r = await fetch('https://api.github.com/repos/trev9575/TideRip/commits/main');
+    if (!r.ok) return;
+    const c = await r.json();
+    const latest = (c.sha || '').slice(0, 7);
+    $('#upd').innerHTML = latest && !v.startsWith(latest) && !latest.startsWith(v.slice(0, 7))
+      ? `• <span class="warn">a newer version is on GitHub (${esc(latest)}) — update from Unraid's Docker tab</span>` : '• <span class="ok">up to date</span>';
+  } catch { /* offline or private repo */ }
+}
+
+// ------------------------------------------------------------------ Tidal sign-in
+async function startLogin() {
+  if (!location.hash.startsWith('#/settings')) go('#/settings');
+  setTimeout(async () => {
+    const box = $('#login-box');
+    if (box) box.innerHTML = '<div class="muted" style="margin-top:12px">Getting a sign-in link from Tidal…</div>';
+    try { await api('/api/login/start', { method: 'POST' }); } catch (e) { fail(e); }
+  }, 60);
+}
+async function logout() { if (!confirm('Sign out of Tidal?')) return; await api('/api/logout', { method: 'POST' }).catch(fail); await loadState(); pageSettings(); }
+
+// ------------------------------------------------------------------ sidebar, banner
+function sidebar() {
+  const st = S.st;
+  $('#side-lib').textContent = st.library.text;
+  $('#side-lib').className = `small ${st.library.kind ? '' : 'muted'}`;
+  $('#side-folder').textContent = st.settings.folder || st.music_dir;
+  $('#side-quality').innerHTML = st.qualities.map((q) => `<option value="${q.value}" ${+st.settings.quality === q.value ? 'selected' : ''}>${esc(q.label)}</option>`).join('');
+  $('#acct').innerHTML = st.logged_in ? '<span class="ok">● Signed in to Tidal</span>' : '<span class="warn">Not signed in</span>';
+  $('#login-btn').classList.toggle('hidden', st.logged_in);
+  const b = $('#banner');
+  b.classList.toggle('hidden', st.logged_in);
+  if (!st.logged_in) b.innerHTML = `<b>Welcome to TideRip!</b> <span class="muted">Sign in to Tidal (paid subscription required), then search for something to download.</span>
+    <button class="pill primary sm" style="margin-left:12px" onclick="startLogin()">Log in to Tidal</button>`;
+}
+$('#side-quality').onchange = (e) => saveSetting('quality', +e.target.value);
+
+// ------------------------------------------------------------------ live events
+function onEvent(ev) {
+  const d = ev.data;
+  switch (ev.type) {
+    case 'job': {
+      S.jobs[d.id] = d;
+      const k = `${d.type}:${d.item_id}`;
+      if (['Queued', 'Downloading…'].includes(d.status) || d.status.startsWith('Done') || d.status.startsWith('Skipped')) S.queued.add(k); else S.queued.delete(k);
+      if (location.hash.startsWith('#/downloads')) renderJob(d);
+      updateNow(); break;
+    }
+    case 'current': S.current = d; updateNow(); break;
+    case 'jobs_removed': d.forEach((id) => { delete S.jobs[id]; $(`#job-${id}`)?.remove(); }); updateNow(); break;
+    case 'toast': toast(d.text, d.tag, () => go('#/downloads')); break;
+    case 'log': S.log.push(d); if (S.log.length > 600) S.log.shift(); { const l = $('#log'); if (l) { l.textContent += '\n' + d.line; l.scrollTop = l.scrollHeight; } } break;
+    case 'login': {
+      const box = $('#login-box');
+      if (d.stage === 'link') {
+        if (box) box.innerHTML = `<div style="margin-top:12px">Open this page, sign in to Tidal and approve TideRip. This updates by itself when you're done (up to 10 minutes).</div>
+          <div class="row" style="margin-top:10px"><a class="pill primary sm" href="${esc(d.link)}" target="_blank" rel="noopener">Open Tidal sign-in page</a><span class="mono">${esc(d.link)}</span></div>`;
+        window.open(d.link, '_blank', 'noopener');
+      } else if (d.stage === 'done') { toast('✓ Signed in to Tidal'); loadState().then(() => location.hash.startsWith('#/settings') && pageSettings()); }
+      else if (box) box.innerHTML = `<div class="err" style="margin-top:12px">Sign-in didn't work: ${esc(d.error)}</div>`;
+      break;
+    }
+    case 'suggest_progress': if ($('#sprog')) { $('#sprog').style.width = `${d.pct}%`; $('#sstat').textContent = d.text; } status(d.text); break;
+    case 'suggest_done': S.suggest = { ...d, running: false }; toast(`✦ ${d.for_you.length} suggestions and ${d.new_hot.length} new releases ready`, 'done', () => go('#/foryou'));
+      if ($('#sbtn')) { $('#sbtn').disabled = false; $('#sbtn').textContent = '✦ Find suggestions again'; } renderSuggest(); break;
+    case 'suggest_failed': S.suggest.running = false; fail(new Error(d.error)); if ($('#sbtn')) { $('#sbtn').disabled = false; $('#sbtn').textContent = '✦ Find suggestions'; } renderSuggest(); break;
+    case 'gap': S.gaps.results[d.artist] = d; gapsRenderArtists(); if (S.gaps.sel.has(d.artist)) gapsShowMissing(); gapsButtons(); break;
+    case 'gaps_progress': if ($('#gprog')) { $('#gprog').style.width = `${d.pct}%`; $('#gstat').textContent = d.text; } break;
+    case 'gaps_done': {
+      S.gaps.running = false; gapsButtons();
+      const total = Object.values(S.gaps.results).reduce((n, r) => n + (r.status === 'ok' ? gapVisible(r).length : 0), 0);
+      if (total) toast(`◐ ${total} albums missing from your library`, 'done', () => go('#/gaps'));
+      break;
+    }
+    default: break;
+  }
+}
+function connectEvents() {
+  const es = new EventSource('/api/events');
+  let dropped = false;
+  es.onmessage = (e) => { try { onEvent(JSON.parse(e.data)); } catch (err) { console.error(err); } };
+  es.onerror = () => { dropped = true; status('Reconnecting to the server…', 'warn'); };
+  es.onopen = () => { if (dropped) { dropped = false; status('Reconnected.'); loadState(); } };
+}
+
+async function loadState() {
+  const st = await api('/api/state');
+  S.st = st;
+  S.jobs = Object.fromEntries(st.jobs.map((j) => [j.id, j]));
+  S.current = st.current;
+  S.queued = new Set(st.queued.map(([t, i]) => `${t}:${i}`));
+  S.suggest = { ...st.suggest };
+  S.gaps.results = st.gaps.results || {};
+  S.gaps.running = st.gaps.running;
+  if (st.gaps.artists?.length) S.gaps.artists = st.gaps.artists.sort((a, b) => b.owned - a.owned || a.artist.localeCompare(b.artist));
+  S.log = st.log || [];
+  sidebar(); updateNow();
+}
+
+(async function start() {
+  try { await loadState(); } catch (e) { main(`<div class="page"><div class="empty"><div class="big">Can't reach TideRip</div>${esc(e.message)}</div></div>`); return; }
+  connectEvents();
+  route();
+})();

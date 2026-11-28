@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TideRip — sign in</title><link rel="stylesheet" href="/static/style.css"></head>
+<body class="login"><form id="f" class="login-box">
+<div class="logo"><span class="mark">≈</span> TideRip</div>
+<input id="p" type="password" placeholder="Password" autofocus>
+<button class="pill primary">Sign in</button><div id="e" class="err small"></div></form>
+<script>
+document.getElementById('f').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const r = await fetch('/api/auth', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({password: document.getElementById('p').value})});
+  if (r.ok) location.href = '/'; else document.getElementById('e').textContent = 'Wrong password';
+};
+</script></body></html>

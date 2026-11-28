@@ -1,0 +1,33 @@
+# TideRip behind Mullvad (WireGuard) using gluetun. For Unraid, see docs/INSTALL-UNRAID.md instead.
+# Fill in the four values marked <...>, then: docker compose up -d   ->  http://<server-ip>:8686
+services:
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    ports:
+      - "8686:8686"          # TideRip's web page is published on the VPN container
+    environment:
+      VPN_SERVICE_PROVIDER: mullvad
+      VPN_TYPE: wireguard
+      WIREGUARD_PRIVATE_KEY: "<PrivateKey from your Mullvad WireGuard config>"
+      WIREGUARD_ADDRESSES: "<Address from your Mullvad WireGuard config, e.g. 10.66.12.34/32>"
+      SERVER_COUNTRIES: "<your own country, e.g. USA>"
+      FIREWALL_OUTBOUND_SUBNETS: "<your LAN, e.g. 192.168.1.0/24>"   # lets TideRip reach Plex on your LAN
+      TZ: America/New_York
+    restart: unless-stopped
+
+  tiderip:
+    image: ghcr.io/trev9575/tiderip:latest
+    container_name: tiderip
+    network_mode: "service:gluetun"   # all of TideRip's traffic goes through Mullvad (kill switch included)
+    depends_on: [gluetun]
+    user: "99:100"
+    environment:
+      UMASK: "000"
+      # TIDERIP_PASSWORD: "optional extra password for the web page"
+    volumes:
+      - ./config:/config
+      - /mnt/user/music:/music
+    restart: unless-stopped

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TideRip</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><circle cx='32' cy='32' r='30' fill='%232bd46a'/><path d='M14 38c6-8 12-8 18 0s12 8 18 0' stroke='black' stroke-width='5' fill='none' stroke-linecap='round'/><path d='M14 26c6-8 12-8 18 0s12 8 18 0' stroke='black' stroke-width='5' fill='none' stroke-linecap='round' opacity='.55'/></svg>">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <div class="logo"><span class="mark">≈</span> TideRip</div>
+    <nav class="panel" id="nav">
+      <a href="#/search" data-nav="search"><i><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></i>Search</a>
+      <a href="#/foryou" data-nav="foryou"><i><svg viewBox="0 0 24 24"><path d="M12 2l2.6 6.9L22 9.5l-5.6 4.7L18.2 22 12 17.8 5.8 22l1.8-7.8L2 9.5l7.4-.6z" fill="currentColor"/></svg></i>For you</a>
+      <a href="#/gaps" data-nav="gaps"><i><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg></i>Fill the gaps</a>
+      <a href="#/downloads" data-nav="downloads"><i><svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 20h16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></i>Downloads <b id="nav-count"></b></a>
+      <a href="#/settings" data-nav="settings"><i><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></i>Settings</a>
+    </nav>
+    <div class="panel grow">
+      <div class="side-h">▤ Your library</div>
+      <div id="side-lib" class="muted small">Not connected yet</div>
+      <button class="pill sm" onclick="go('#/foryou'); runSuggest()">✦ Find albums for me</button>
+      <div class="spacer"></div>
+      <div class="cap">Audio quality</div>
+      <select id="side-quality"></select>
+      <div class="cap">Saving to</div>
+      <div id="side-folder" class="small"></div>
+      <div class="links"><a href="#/settings">Change</a><a href="#/settings" onclick="setTimeout(()=>scrollToId('naming'),50)">Naming…</a></div>
+    </div>
+  </aside>
+  <main id="main-wrap">
+    <header id="top">
+      <button class="circ" onclick="history.back()" title="Back">‹</button>
+      <button class="circ" onclick="history.forward()" title="Forward">›</button>
+      <label class="search"><span class="sic"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><input id="q" placeholder="What do you want to download?" autocomplete="off"></label>
+      <div class="grow"></div>
+      <span id="acct" class="muted small"></span>
+      <button id="login-btn" class="pill primary sm hidden" onclick="startLogin()">Log in to Tidal</button>
+    </header>
+    <div id="banner" class="hidden"></div>
+    <section id="main"></section>
+  </main>
+  <footer id="now">
+    <div class="now-l"><img id="now-img" alt=""><div><div id="now-title" class="b">Nothing downloading</div><div id="now-sub" class="muted small">Pick an album and press ⬇</div></div></div>
+    <div class="now-c"><div class="now-row"><button class="ghost" title="Stop the current download" onclick="stopCurrent()">■</button><span id="now-state" class="small b"></span></div>
+      <div class="now-row"><span id="now-left" class="tiny muted"></span><div class="bar"><div id="now-bar"></div></div><span id="now-right" class="tiny muted"></span></div></div>
+    <div class="now-r"><span id="status" class="small muted"></span><a href="#/downloads" class="ghost">☰ Queue</a></div>
+  </footer>
+</div>
+<div id="menu" class="hidden"></div>
+<div id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
