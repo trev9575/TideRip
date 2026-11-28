@@ -196,6 +196,7 @@ TideRip is rebuilt automatically whenever its code changes, and every Monday to 
 |---|---|
 | **"TideRip is only available on your local network"** | You're not on your LAN or WireGuard, or a reverse proxy is in front of it. Connect WireGuard first. If your LAN uses unusual addresses, add them to *Allowed networks* (Advanced View in the template). |
 | **"Open TideRip by the server's IP address or local hostname"** | You used a domain name. Use the IP or `tower`, or add the name to *Extra allowed hostnames*. |
+| **Port 8686 is already used by another container** | Change only the *host* side. With gluetun: edit **gluetun** → TideRip web port → Host Port `8687` (keep Container Port `8686`) → Apply, then restart TideRip. Without VPN: edit TideRip → Web UI port `8687`. Then open `http://<unraid-ip>:8687`. Don't change `TIDERIP_PORT`. |
 | **Page doesn't load at all** | Is gluetun running and *healthy* (Docker tab)? Is port 8686 published on **gluetun**, and removed from TideRip? Restart TideRip after gluetun. |
 | **Check VPN says "Not using Mullvad"** | TideRip isn't on gluetun's network. Re-check Part 4b step 3. |
 | **Can't reach Plex** | Set `FIREWALL_OUTBOUND_SUBNETS` on gluetun to your LAN (Part 3) and restart both containers. Use the Plex server's LAN IP, not `localhost`. |
