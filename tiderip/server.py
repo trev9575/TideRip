@@ -316,6 +316,7 @@ class State:
         self.gaps_results: dict = self._load_json("gaps_results.json", {})
         self.gaps_cancel = asyncio.Event()
         self.gaps_running = False
+        self.gaps_bg = False
         self.login_task = None
         self.lib_cache: dict = {}
         self.gaps_details: dict = {}
@@ -560,7 +561,7 @@ async def state(request):
                                             "use_plays", "plex_url", "plex_section_title", "plex_name", "library_kind",
                                             "library_path", "seeds", "similar", "inc_eps", "inc_own", "new_days",
                                             "new_singles", "gaps_top", "gaps_eps", "gaps_live", "gaps_comp",
-                                            "search_source", "main_artist_only", "balance")},
+                                            "search_source", "main_artist_only", "balance", "auto_discover")},
         "plex_token_set": bool(st.settings.get("plex_token")), "music_dir": MUSIC_DIR,
         "library": st.library_desc(),
         "naming": {"folder": fp.folder_format, "track": fp.track_format, "ascii": fp.restrict_characters,
@@ -573,7 +574,8 @@ async def state(request):
         "paused": st.downloads.paused,
         "log": list(st.log)[-200:],
         "suggest": {"running": st.suggest_running, "at": st.suggest.get("at", 0), "for_you": [], "new_hot": []},
-        "gaps": {"running": st.gaps_running, "results": st.gaps_results,
+        "gaps": {"running": st.gaps_running, "background": st.gaps_bg, "at": st.settings.get("gaps_at"),
+                 "results": st.gaps_results,
                  "artists": [{"artist": a, "owned": len(t)} for a, t in st.gaps_lib.items()]},
         "queued": [list(k) for k in st.queued_keys],
     })
@@ -724,6 +726,55 @@ async def artist(request):
     return await _tidal_page(st, "artist", i, lambda: st.backend.artist(i))
 
 
+@routes.get("/api/artist/{id}/top")
+async def artist_top(request):
+    """An artist's most popular songs: Tidal, or Deezer while Tidal is busy / rate-limiting (cached for a day).
+    Songs from albums already in your library are marked."""
+    st, i = S(request), request.match_info["id"]
+    name = request.query.get("n", "")
+    key = ("top", i)
+    hit = st.page_cache.get(key)
+    if hit and time.time() - hit[0] < 86400:
+        items, source = hit[1], hit[2]
+    else:
+        items, source = [], "tidal"
+        if not i.startswith("dz:") and C.tidal_cooling_down() <= 0 and st.backend.has_creds():
+            try:
+                r = await asyncio.wait_for(st.backend.api(f"artists/{i}/toptracks", {"limit": 20}), 12)
+                items = [t for t in r.get("items", []) if t.get("title")]
+            except Exception:  # noqa: BLE001
+                items = []
+        if not items:
+            source = "deezer"
+            try:
+                dz = {"id": i} if i.startswith("dz:") else await C.Catalog(st.backend, st.deezer)._deezer_artist(name)
+                if dz:
+                    d = await st.deezer._get(f"/artist/{str(dz['id'])[3:]}/top", {"limit": 20})
+                    items = [C.Deezer.track(t) for t in d.get("data", [])]
+            except Exception as e:  # noqa: BLE001
+                if not items:
+                    return _api_error(e)
+        seen, uniq = set(), []
+        for t in items:  # the same song on several releases: keep its first (most popular) entry
+            k = C.norm(t.get("title"))
+            if k and k not in seen:
+                seen.add(k)
+                uniq.append(t)
+        items = uniq[:10]
+        if items:
+            st.page_cache[key] = (time.time(), items, source)
+    owned: list = []
+    try:
+        idx = await _library_index(st)
+    except Exception:  # noqa: BLE001
+        idx = None
+    if idx is not None and items:
+        albums = [{"id": str(t.get("id")), "title": (t.get("album") or {}).get("title", ""),
+                   "artist": t.get("artist"), "artists": t.get("artists")} for t in items]
+        owned = sorted(idx.owned_ids(name or C.item_artist(items[0]), albums))
+    return web.json_response({"tracks": items, "source": source, "owned": owned})
+
+
 @routes.get("/api/artist/{id}/similar")
 async def artist_similar(request):
     """Similar artists for an artist page: Tidal, or Deezer while Tidal is rate-limiting (cached for a day)."""
@@ -734,11 +785,13 @@ async def artist_similar(request):
     if hit and time.time() - hit[0] < 86400:
         items = hit[1]
     else:
-        cat = C.Catalog(st.backend, st.deezer)
+        cat = C.Catalog(st.backend, st.deezer, tidal_slots=8)  # someone is looking at this page: Tidal first
         try:
             raw = await asyncio.wait_for(cat.similar({"id": i, "name": name}), 30)
         except Exception as e:  # noqa: BLE001
             return _api_error(e)
+        finally:
+            await cat.close()
         items = [{"id": a.get("id"), "name": a.get("name"), "picture": a.get("picture")}
                  for a in raw if a.get("name") and C.norm(a.get("name")) != C.norm(name)][:18]
         if items:
@@ -883,7 +936,7 @@ async def settings(request):
     allowed = {"folder": str, "quality": int, "skip_history": bool, "source_subdirs": bool, "find_alternates": bool,
                "use_plays": bool, "seeds": int, "similar": int, "inc_eps": bool, "inc_own": bool, "new_days": int,
                "new_singles": bool, "gaps_top": int, "gaps_eps": bool, "gaps_live": bool, "gaps_comp": bool,
-               "search_source": str, "main_artist_only": bool, "balance": int}
+               "search_source": str, "main_artist_only": bool, "balance": int, "auto_discover": bool}
     for k, typ in allowed.items():
         if k in b:
             try:
@@ -1029,6 +1082,55 @@ async def suggest_get(request):
     return web.json_response(await _fresh_suggestions(st))
 
 
+async def _run_suggest(st: "State", background: bool = False):
+    """Find suggestions (For you + New & Hot). In the background it is quiet and gentler on Tidal."""
+    s = st.settings
+    loop = asyncio.get_running_loop()
+
+    def progress(text, pct):
+        st.bus.publish("suggest_progress", {"text": text, "pct": pct, "background": background})
+
+    st.suggest_running = True
+    try:
+        library, plays = await loop.run_in_executor(None, lambda: st.read_library(progress))
+        if not library:
+            raise RuntimeError("No artists/albums found in your library.")
+        top = []
+        if s.get("use_plays", True) and s.get("library_kind") == "plex":
+            try:
+                top = await loop.run_in_executor(None, lambda: st.plex().top_tracks(s.get("plex_section", "")))
+            except Exception as e:  # noqa: BLE001
+                log.warning("Couldn't read most-played songs from Plex: %s", e)
+        if not s.get("use_plays", True):
+            plays = None
+        progress(f"Your library: {len(library)} artists, {sum(len(v) for v in library.values())} albums. "
+                 "Looking for music…", 0)
+        out, hot = await st.backend.suggest(library, int(s.get("seeds", 30)), int(s.get("similar", 60)),
+                                            bool(s.get("inc_eps", False)), bool(s.get("inc_own", False)),
+                                            progress, int(s.get("new_days", 90)), bool(s.get("new_singles", True)),
+                                            plays, top, int(s.get("balance", 50)) / 100,
+                                            tidal_slots=1 if background else 2)
+        fresh = {"for_you": [suggestion_dict(x) for x in out], "new_hot": [suggestion_dict(x) for x in hot],
+                 "at": time.time()}
+        progress("Sorting suggestions by genre…", 100)
+        try:
+            await C.add_genres(st.deezer, fresh["for_you"] + fresh["new_hot"], progress)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Couldn't look up genres: %s", e)
+        st.suggest = fresh
+        st._save_json("suggestions.json", st.suggest)
+        st.suggest_running = False
+        st.bus.publish("suggest_done", {**await _fresh_suggestions(st), "quiet": background})
+    except Exception as e:  # noqa: BLE001
+        if background:
+            log.warning("Background suggestions refresh failed: %s", e)
+            st.bus.publish("suggest_done", {**await _fresh_suggestions(st), "quiet": True})
+        else:
+            st.bus.publish("suggest_failed", {"error": C.friendly_error(e) if not isinstance(e, RuntimeError) else str(e)})
+    finally:
+        st.suggest_running = False
+
+
 @routes.post("/api/suggest")
 async def suggest(request):
     st = S(request)
@@ -1036,113 +1138,123 @@ async def suggest(request):
         return web.json_response({"error": "Already running."}, status=409)
     if not st.backend.has_creds():
         return web.json_response({"error": "Sign in to Tidal first (Settings)."}, status=400)
-    s = st.settings
-    loop = asyncio.get_running_loop()
-
-    def progress(text, pct):
-        st.bus.publish("suggest_progress", {"text": text, "pct": pct})
-
-    async def run():
-        st.suggest_running = True
-        try:
-            library, plays = await loop.run_in_executor(None, lambda: st.read_library(progress))
-            if not library:
-                raise RuntimeError("No artists/albums found in your library.")
-            top = []
-            if s.get("use_plays", True) and s.get("library_kind") == "plex":
-                plex = C.PlexReadOnly(s.get("plex_url", ""), s.get("plex_token", ""))
-                try:
-                    top = await loop.run_in_executor(None, lambda: plex.top_tracks(s.get("plex_section", "")))
-                except Exception as e:  # noqa: BLE001
-                    log.warning("Couldn't read most-played songs from Plex: %s", e)
-            if not s.get("use_plays", True):
-                plays = None
-            progress(f"Your library: {len(library)} artists, {sum(len(v) for v in library.values())} albums. "
-                     "Asking Tidal…", 0)
-            out, hot = await st.backend.suggest(library, int(s.get("seeds", 30)), int(s.get("similar", 60)),
-                                                bool(s.get("inc_eps", False)), bool(s.get("inc_own", False)),
-                                                progress, int(s.get("new_days", 90)), bool(s.get("new_singles", True)),
-                                                plays, top, int(s.get("balance", 50)) / 100)
-            fresh = {"for_you": [suggestion_dict(x) for x in out], "new_hot": [suggestion_dict(x) for x in hot],
-                     "at": time.time()}
-            progress("Sorting suggestions by genre…", 100)
-            try:
-                await C.add_genres(st.deezer, fresh["for_you"] + fresh["new_hot"], progress)
-            except Exception as e:  # noqa: BLE001
-                log.warning("Couldn't look up genres: %s", e)
-            st.suggest = fresh
-            st._save_json("suggestions.json", st.suggest)
-            st.suggest_running = False
-            st.bus.publish("suggest_done", await _fresh_suggestions(st))
-        except Exception as e:  # noqa: BLE001
-            st.bus.publish("suggest_failed", {"error": C.friendly_error(e) if not isinstance(e, RuntimeError) else str(e)})
-        finally:
-            st.suggest_running = False
-
-    asyncio.ensure_future(run())
+    asyncio.ensure_future(_run_suggest(st))
     return ok()
 
 
 # ---------- fill the gaps
-@routes.post("/api/gaps/load")
-async def gaps_load(request):
-    st = S(request)
-    try:
-        async with _lib_lock:
-            details = await asyncio.get_running_loop().run_in_executor(
-                None, lambda: st.read_details(lambda t, p: st.bus.publish("gaps_progress", {"text": t, "pct": p})))
-    except Exception as e:  # noqa: BLE001
-        return web.json_response({"error": str(e)}, status=400)
+async def _gaps_library(st: "State", progress=None) -> list:
+    async with _lib_lock:
+        details = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: st.read_details(progress or (lambda *a: None)))
     lib, _ = C.details_to_library(details)
     skip = {C.norm("Various Artists"), C.norm("Various"), C.norm("Unknown Artist"), ""}
     st.gaps_lib = {a: t for a, t in lib.items() if C.norm(a) not in skip}
     st.gaps_details = collections.defaultdict(list)
     for r in details:
         st.gaps_details[r["artist"]].append(r)
-    return web.json_response({"artists": sorted(({"artist": a, "owned": len(t)} for a, t in st.gaps_lib.items()),
-                                                key=lambda x: (-x["owned"], x["artist"].casefold()))})
+    return details
 
 
-@routes.post("/api/gaps/scan")
-async def gaps_scan(request):
+def _gaps_artists_list(st: "State") -> list:
+    return sorted(({"artist": a, "owned": len(t)} for a, t in st.gaps_lib.items()),
+                  key=lambda x: (-x["owned"], x["artist"].casefold()))
+
+
+@routes.post("/api/gaps/load")
+async def gaps_load(request):
     st = S(request)
-    if st.gaps_running:
-        return web.json_response({"error": "Already checking."}, status=409)
-    if not st.gaps_lib:
-        return web.json_response({"error": "Load your library first."}, status=400)
-    if not st.backend.has_creds():
-        return web.json_response({"error": "Sign in to Tidal first (Settings)."}, status=400)
-    b = await body(request)
-    artists = [a for a in b.get("artists", []) if a in st.gaps_lib]
-    if not artists:
-        n = int(b.get("top", 50))
-        artists = [a for a, _ in sorted(st.gaps_lib.items(), key=lambda kv: -len(kv[1]))[:n]]
-    opts = {"eps": bool(b.get("eps", False)), "hide_live": bool(b.get("hide_live", True)),
-            "hide_comp": bool(b.get("hide_comp", True))}
+    try:
+        await _gaps_library(st, lambda t, p: st.bus.publish("gaps_progress", {"text": t, "pct": p}))
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"error": str(e)}, status=400)
+    return web.json_response({"artists": _gaps_artists_list(st)})
+
+
+def _gap_opts(st: "State", b: dict | None = None) -> dict:
+    s, b = st.settings, b or {}
+    return {"eps": bool(b.get("eps", s.get("gaps_eps", False))), "hide_live": bool(b.get("hide_live", s.get("gaps_live", True))),
+            "hide_comp": bool(b.get("hide_comp", s.get("gaps_comp", True)))}
+
+
+async def _run_gaps(st: "State", artists: list, opts: dict, background: bool = False, fresh: bool = False):
     st.gaps_cancel = asyncio.Event()
+    st.gaps_running, st.gaps_bg = True, background
+    last_save = [time.time()]
 
     def on_result(res):
         res = {**res, "owned_titles": None}
         st.gaps_results[res["artist"]] = res
         st.bus.publish("gap", res)
+        if time.time() - last_save[0] > 20:
+            last_save[0] = time.time()
+            st._save_json("gaps_results.json", st.gaps_results)
 
     def progress(text, pct):
-        st.bus.publish("gaps_progress", {"text": text, "pct": pct})
+        st.bus.publish("gaps_progress", {"text": text, "pct": pct, "background": background})
 
-    async def run():
-        st.gaps_running = True
+    st.bus.publish("gaps_started", {"count": len(artists), "background": background})
+    try:
+        await C.scan_gaps(st.backend, st.gaps_lib, artists, opts, on_result, progress, st.gaps_cancel,
+                          st.gaps_details, tidal_slots=1 if background else 2, fresh=fresh)
+        if not st.gaps_cancel.is_set() and len(artists) >= len(st.gaps_lib):
+            st.settings["gaps_at"] = time.time()
+            st.save_settings()
+    except Exception as e:  # noqa: BLE001
+        progress(f"✗ {C.friendly_error(e)}", 100)
+    finally:
+        st.gaps_running, st.gaps_bg = False, False
+        st._save_json("gaps_results.json", st.gaps_results)
+        st.bus.publish("gaps_done", {"background": background, "at": st.settings.get("gaps_at")})
+
+
+@routes.post("/api/gaps/scan")
+async def gaps_scan(request):
+    st = S(request)
+    if st.gaps_running and st.gaps_bg:  # a background refresh is running: take over (its work is cached)
+        st.gaps_cancel.set()
+        for _ in range(100):
+            if not st.gaps_running:
+                break
+            await asyncio.sleep(0.1)
+    if st.gaps_running:
+        return web.json_response({"error": "Already checking."}, status=409)
+    if not st.gaps_lib:
         try:
-            await C.scan_gaps(st.backend, st.gaps_lib, artists, opts, on_result, progress, st.gaps_cancel,
-                              st.gaps_details)
+            await _gaps_library(st)
         except Exception as e:  # noqa: BLE001
-            progress(f"✗ {C.friendly_error(e)}", 100)
-        finally:
-            st.gaps_running = False
-            st._save_json("gaps_results.json", st.gaps_results)
-            st.bus.publish("gaps_done", {})
-
-    asyncio.ensure_future(run())
+            return web.json_response({"error": str(e)}, status=400)
+    b = await body(request)
+    artists = [a for a in b.get("artists", []) if a in st.gaps_lib]
+    if not artists:
+        n = int(b.get("top", 0) or 0)
+        ranked = [x["artist"] for x in _gaps_artists_list(st)]
+        artists = ranked[:n] if n > 0 else ranked
+    asyncio.ensure_future(_run_gaps(st, artists, _gap_opts(st, b), fresh=bool(b.get("fresh"))))
     return ok(count=len(artists))
+
+
+async def discovery_loop(st: "State"):
+    """Keeps Fill the gaps and For you ready: re-checks your artists once a day and refreshes suggestions every
+    few days, in the background, mostly from Deezer so Tidal stays free for downloads."""
+    await asyncio.sleep(int(os.environ.get("TIDERIP_DISCOVER_DELAY", "120")))
+    while True:
+        s = st.settings
+        try:
+            if s.get("auto_discover", True) and s.get("library_kind"):
+                if not st.gaps_running and time.time() - float(s.get("gaps_at") or 0) > 20 * 3600:
+                    await _gaps_library(st)
+                    if st.gaps_lib:
+                        log.info("Background: checking %d artists for missing albums", len(st.gaps_lib))
+                        await _run_gaps(st, [x["artist"] for x in _gaps_artists_list(st)], _gap_opts(st),
+                                        background=True)
+                if (st.backend.has_creds() and not st.suggest_running
+                        and time.time() - float(st.suggest.get("at") or 0) > 3 * 86400):
+                    log.info("Background: refreshing suggestions")
+                    await _run_suggest(st, background=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Background discovery: %s", e)
+        await asyncio.sleep(1800)
 
 
 @routes.post("/api/gaps/stop")
@@ -1410,6 +1522,7 @@ async def on_startup(app):
     st.bus.loop = st.loop
     st.restore_queue()
     app["flush"] = asyncio.ensure_future(st.flush_loop())
+    app["discover"] = asyncio.ensure_future(discovery_loop(st))
     threading.Thread(target=st.log_pump, daemon=True).start()
     lg = logging.getLogger("streamrip")
     h = C._UiLogHandler()
@@ -1429,6 +1542,7 @@ async def on_shutdown(app):
     st: State = app["state"]
     st.downloads.stopping = True
     st.save_queue()  # before stopping the download, so it is saved as "still to do"
+    C.CATALOG_CACHE.save(True)
     st.downloads.shutdown()
     log.info("Saved the download queue; it resumes on the next start.")
 

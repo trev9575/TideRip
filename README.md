@@ -9,7 +9,8 @@ Docker, built on [streamrip](https://github.com/nathom/streamrip).
 
 ## Features
 
-- **Search and browse:** artists, albums and songs, with big artist and album pages and cover grids. Hover and press
+- **Search and browse:** artists, albums and songs, with big artist and album pages and cover grids. Artist pages
+  show their **Popular** songs (marked when they're already in your library) and similar artists. Hover and press
   ⬇ to download, or Ctrl/Shift-click to pick several.
 - **Keeps working when Tidal is busy.** If Tidal is rate-limiting (HTTP 429) or not answering, search and album
   pages switch to **Deezer's** public catalog automatically. Anything you queue is matched back to the exact Tidal
@@ -25,6 +26,9 @@ Docker, built on [streamrip](https://github.com/nathom/streamrip).
   your taste is represented, and weighted by what you actually **play** in Plex. **New & Hot** lists recent releases
   from your artists and similar ones. Filter by **genre** and **decade**.
 - **Fill the gaps:** finds the albums by your artists that you don't have yet, with one click to download them.
+  Tidal and Deezer share the lookups (Tidal only allows about one request a second) and everything is cached, so a
+  first check of ~1,000 artists takes minutes and re-checks take seconds. It re-checks itself once a day in the
+  background, and For you refreshes itself every few days, so both are ready when you open them.
   - **Incomplete albums:** albums you only have some songs of ("7 of 12"). Only the missing songs download, into
     the album's existing folder when TideRip can find it.
   - **Duplicates:** albums that are in your library more than once, with track counts, formats, folders and

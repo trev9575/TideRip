@@ -647,7 +647,7 @@ class Backend:
     async def suggest(self, library: dict, max_seeds: int, max_similar: int,
                       include_eps: bool, include_own_artists: bool, progress,
                       new_days: int = 90, new_singles: bool = True, plays: dict | None = None,
-                      top_tracks: list | None = None, balance: float = 0.5):
+                      top_tracks: list | None = None, balance: float = 0.5, tidal_slots: int = 2):
         """library: {artist_display_name: set(normalised album titles)}
 
         Returns (suggestions, new_and_hot), each a list of Suggestion in "best for you" order.
@@ -700,8 +700,8 @@ class Backend:
             progress("Using your Plex play counts — most played: " + ", ".join(top), 0)
         else:
             seed_weight = {a: 1.0 + math.log(len(t)) for a, t in seeds}  # 1 album -> 1.0, 30 albums -> 4.4
-        sem = asyncio.Semaphore(4)
-        cat = Catalog(self, getattr(self, "deezer", None))
+        sem = asyncio.Semaphore(8)
+        cat = Catalog(self, getattr(self, "deezer", None), tidal_slots=tidal_slots)
 
         def akey(artist: dict) -> str:
             return "n:" + norm(artist.get("name"))
@@ -1363,48 +1363,45 @@ _LIVE_RE = re.compile(r"\b(live|unplugged|in concert|on stage|at the [a-z]+ (?:h
 _COMP_RE = re.compile(r"\b(greatest hits|best of|the very best|collection|anthology|essentials?|hits)\b", re.I)
 
 
+def _fmt_eta(sec: float) -> str:
+    if sec < 60:
+        return "under a minute"
+    m = round(sec / 60)
+    return f"about {m} min" if m < 90 else f"about {m / 60:.1f} hours"
+
+
 async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_result, progress, cancel,
-                    details: dict | None = None):
-    """For each artist: find them (Tidal, or Deezer while Tidal is rate-limiting), list their releases,
-    report the ones you don't own."""
-    cache_path = os.path.join(APP_DIR, "gaps_cache.json")
-    try:
-        with open(cache_path, encoding="utf-8") as f:
-            cache = json.load(f)
-    except Exception:  # noqa: BLE001
-        cache = {}
-    cat = Catalog(backend, getattr(backend, "deezer", None))
+                    details: dict | None = None, tidal_slots: int = 2, fresh: bool = False):
+    """For each artist: find them, list their releases and report the ones you don't own plus the ones you only
+    partly have. Tidal and Deezer share the work (see Catalog), and everything is cached, so a re-check of
+    artists looked at in the last few days is instant."""
+    cat = Catalog(backend, getattr(backend, "deezer", None), tidal_slots=tidal_slots, fresh=fresh)
     index = OwnedIndex(library)
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(10)
     done = 0
+    t0 = time.time()
+    total = len(artists)
 
     async def one(name):
         nonlocal done
         if cancel.is_set():
             return
-        key = f"{norm(name)}|{int(opts['eps'])}"
-        hit = cache.get(key)
         async with sem:
             if cancel.is_set():
                 return
             try:
-                fresh = hit and time.time() - hit.get("ts", 0) < (3 * 86400 if hit.get("source") != "deezer" else 3600)
-                if fresh:
-                    artist, releases, source = hit["artist"], hit["albums"], hit.get("source", "tidal")
-                else:
-                    artist = await cat.find_artist(name)
-                    releases = await cat.albums(artist, opts["eps"]) if artist else []
-                    source = "deezer" if artist and str(artist.get("id", "")).startswith("dz:") else "tidal"
-                    keep = ("id", "title", "type", "releaseDate", "cover", "numberOfTracks", "popularity",
-                            "explicit", "audioQuality", "artist", "version", "upc", "source")
-                    releases = [{k: r.get(k) for k in keep} for r in releases]
-                    artist = {k: artist.get(k) for k in ("id", "name", "picture")} if artist else None
-                    if artist:
-                        cache[key] = {"ts": time.time(), "artist": artist, "albums": releases, "source": source}
+                artist = await cat.find_artist(name)
+                releases = await cat.albums(artist, opts["eps"]) if artist else []
+                source = "deezer" if artist and str(artist.get("id", "")).startswith("dz:") else "tidal"
             except Exception as e:  # noqa: BLE001
                 done += 1
                 on_result({"artist": name, "status": f"error: {friendly_error(e)}", "missing": [], "owned": 0})
                 return
+            recs = (details or {}).get(name, [])
+            need = _partial_lookups(recs, releases)
+            if need:
+                later.append((name, recs, releases, need))
+            partial = _partials(recs, releases)
         owned = library.get(name, set())
         have_ids = index.owned_ids(name, releases)
         best: dict = {}
@@ -1422,44 +1419,81 @@ async def scan_gaps(backend, library: dict, artists: list[str], opts: dict, on_r
             if cur is None or score > (bool(cur.get("explicit")), cur.get("popularity") or 0):
                 best[n] = r
         missing = sorted(best.values(), key=lambda r: r.get("releaseDate") or "", reverse=True)
-        partial = []
-        try:
-            partial = await _partials(cat, (details or {}).get(name, []), releases)
-        except Exception as e:  # noqa: BLE001
-            _LOG_QUEUE.put(f"[WARNING] Couldn't check song counts for {name}: {e}")
         done += 1
-        on_result({"artist": name, "tidal": artist, "owned": len(owned), "missing": missing, "source": source,
-                   "partial": partial, "status": "ok" if artist else "not found on Tidal or Deezer"})
-        progress(f"Checked {done}/{len(artists)} artists…", 100 * done / max(len(artists), 1))
+        res = {"artist": name, "tidal": artist, "owned": len(owned), "missing": missing, "source": source,
+               "partial": partial, "checked": time.time(), "status": "ok" if artist else "not found on Tidal or Deezer"}
+        results[name] = res
+        on_result(res)
+        if done % 3 == 0 or done == total:
+            el = time.time() - t0
+            left = (el / done) * (total - done) if done else 0
+            progress(f"Checked {done:,} of {total:,} artists" + (f" · {_fmt_eta(left)} left" if done < total and el > 3 else ""),
+                     100 * done / max(total, 1))
+        if done % 50 == 0:
+            await asyncio.to_thread(cat.cache.save)
 
+    later: list = []
+    results: dict = {}
     await asyncio.gather(*(one(a) for a in artists))
+
+    # 2nd pass: song counts for albums you own that came from Deezer (for "Incomplete albums")
+    if later and not cancel.is_set():
+        n2 = 0
+        sem2 = asyncio.Semaphore(4)
+
+        async def counts(name, recs, releases, need):
+            nonlocal n2
+            if cancel.is_set():
+                return
+            async with sem2:
+                if cancel.is_set():
+                    return
+                await _fill_counts(cat, need)
+            n2 += 1
+            res = results.get(name)
+            if res:
+                part = _partials(recs, releases)
+                if part != res["partial"]:
+                    on_result({**res, "partial": part})
+            if n2 % 5 == 0 or n2 == len(later):
+                progress(f"Checked {done:,} artists · now comparing song counts for incomplete albums… "
+                         f"{n2}/{len(later)}", 100 * n2 / len(later))
+
+        await asyncio.gather(*(counts(*x) for x in later))
     await cat.close()
-    try:
-        with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump(cache, f)
-    except OSError:
-        pass
-    progress("Stopped." if cancel.is_set() else f"Done — checked {done} artists{cat.source_note()}.", 100)
+    el = time.time() - t0
+    progress("Stopped." if cancel.is_set() else
+             f"Done — checked {done:,} artists in {_fmt_eta(el) if el >= 60 else f'{el:.0f}s'}{cat.source_note()}.", 100)
 
 
-async def _partials(cat: "Catalog", records: list, releases: list) -> list:
-    """Incomplete albums for one artist. Deezer's discography lists have no song counts, so those few
-    candidate editions are looked up one by one."""
-    if not records or not releases:
-        return []
+def _partial_lookups(records: list, releases: list) -> list:
+    """Deezer discography lists have no song counts: the editions that need one looked up (owned titles only)."""
     titles = {norm(r.get("title")) for r in records if r.get("tracks")}
-    need = [r for r in releases if not r.get("numberOfTracks") and str(r.get("id", "")).startswith("dz:")
-            and any(norm(r.get("title")) == t or same_title(t, norm(r.get("title"))) for t in titles)]
-    for r in need[:12]:
+    return [r for r in releases if not r.get("numberOfTracks") and not r.get("_nt")
+            and str(r.get("id", "")).startswith("dz:")
+            and any(norm(r.get("title")) == t or same_title(t, norm(r.get("title"))) for t in titles)][:12]
+
+
+async def _fill_counts(cat: "Catalog", releases: list):
+    for r in releases:
         try:
-            full = await cat.dz.get_album(r["id"])
-            r["numberOfTracks"] = full.get("numberOfTracks") or len(full.get("tracks") or [])
+            d = await cat.dz._get(f"/album/{str(r['id'])[3:]}")
+            r["numberOfTracks"] = d.get("nb_tracks") or None
         except Exception:  # noqa: BLE001
             pass
+        r["_nt"] = 1  # looked up (don't ask again while this discography is cached)
+        cat.cache.dirty = True
+
+
+def _partials(records: list, releases: list) -> list:
+    """Incomplete albums for one artist, from the song counts we have."""
+    if not records or not releases:
+        return []
     out = []
     for rec, rel, have, total in partial_albums(records, releases):
         out.append({"title": rec["title"], "lib_artist": rec["artist"], "year": rec.get("year"), "have": have,
-                    "total": total, "key": rec.get("key"), "path": rec.get("path"), "album": rel})
+                    "total": total, "key": rec.get("key"), "path": rec.get("path"),
+                    "album": {k: v for k, v in rel.items() if not k.startswith("_")}})
     out.sort(key=lambda x: (x["have"] / x["total"], x["total"]), reverse=True)
     return out
 
@@ -2131,7 +2165,7 @@ def fans_to_popularity(fans) -> int:
 class Deezer:
     def __init__(self):
         self._session: aiohttp.ClientSession | None = None
-        self._lock = asyncio.Semaphore(4)
+        self._lock = asyncio.Semaphore(6)
         self._times: list = []
         self._cache: dict = {}
 
@@ -2145,7 +2179,7 @@ class Deezer:
         async with self._lock:
             now = time.time()  # Deezer allows 50 requests / 5 s; stay well under it
             self._times = [t for t in self._times if now - t < 5]
-            if len(self._times) >= 40:
+            if len(self._times) >= 45:
                 await asyncio.sleep(5 - (now - self._times[0]))
             self._times.append(time.time())
             for attempt in range(3):
@@ -2365,42 +2399,152 @@ async def tidal_match(backend: "Backend", media_type: str, data: dict) -> tuple[
 # Tidal when they download.
 # ======================================================================================
 _FAIL = object()
+_MISS = object()
+_RELEASE_KEYS = ("id", "title", "type", "releaseDate", "streamStartDate", "cover", "numberOfTracks", "popularity",
+                 "explicit", "audioQuality", "artist", "artists", "version", "upc", "source", "genre_id", "duration")
+
+
+class _CatalogCache:
+    """What Tidal/Deezer told us about artists, discographies and similar artists, kept on disk so the
+    second look at anything is instant. Shared by For you, New & Hot, Fill the gaps and the background refresh."""
+    TTL = {"artist": 60 * 86400, "none": 7 * 86400, "albums": 3 * 86400, "similar": 14 * 86400, "radio": 3 * 86400}
+
+    def __init__(self):
+        self.d: dict | None = None
+        self.dirty = False
+        self.saved = 0.0
+        self.lock = threading.Lock()
+
+    @property
+    def path(self):
+        return os.path.join(APP_DIR, "catalog_cache.json")
+
+    def _load(self):
+        if self.d is None:
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    raw = json.load(f)
+                old = time.time() - 61 * 86400
+                self.d = {k: v for k, v in raw.items() if isinstance(v, list) and len(v) == 2 and v[0] > old}
+            except Exception:  # noqa: BLE001
+                self.d = {}
+
+    def get(self, key: str, kind: str):
+        self._load()
+        e = self.d.get(key)
+        if e is None:
+            return _MISS
+        ttl = self.TTL["none"] if e[1] is None and kind == "artist" else self.TTL[kind]
+        return e[1] if time.time() - e[0] < ttl else _MISS
+
+    def put(self, key: str, val):
+        self._load()
+        self.d[key] = [time.time(), val]
+        self.dirty = True
+
+    def age(self, key: str) -> float | None:
+        self._load()
+        e = self.d.get(key)
+        return time.time() - e[0] if e else None
+
+    def save(self, force: bool = False):
+        if not self.dirty or self.d is None or (not force and time.time() - self.saved < 30):
+            return
+        with self.lock:
+            snap = dict(self.d)
+            self.dirty, self.saved = False, time.time()
+            try:
+                os.makedirs(APP_DIR, exist_ok=True)
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(snap, f, separators=(",", ":"))
+                os.replace(tmp, self.path)
+            except OSError:
+                self.dirty = True
+
+    def clear(self):
+        self.d = {}
+        self.dirty = True
+
+
+CATALOG_CACHE = _CatalogCache()
 
 
 class Catalog:
-    def __init__(self, backend: "Backend", deezer: Deezer | None = None):
+    """Tidal and Deezer side by side. Tidal only allows about one request a second, so when Tidal is already
+    busy (or rate-limiting) the next lookup goes to Deezer (about 8 a second) instead of waiting in line.
+    Answers are cached on disk (CATALOG_CACHE)."""
+
+    _tidal_inflight = 0  # shared by every Catalog in this process
+
+    def __init__(self, backend: "Backend", deezer: Deezer | None = None, tidal_slots: int = 2, fresh: bool = False):
         self.b = backend
         self.dz = deezer or Deezer()
         self._own_dz = deezer is None
         self.used: set = set()
-        self._dz_artists: dict = {}
+        self.tidal_slots = tidal_slots
+        self.fresh = fresh       # ignore the cache (re-check everything)
+        self.cache_hits = 0
+        self.cache = CATALOG_CACHE
 
     async def close(self):
+        await asyncio.to_thread(self.cache.save, True)
         if self._own_dz:
             await self.dz.close()
 
-    async def _tidal(self, fn, timeout: float = 25.0):
+    def _get(self, key, kind):
+        if self.fresh:
+            return _MISS
+        v = self.cache.get(key, kind)
+        if v is not _MISS:
+            self.cache_hits += 1
+        return v
+
+    def tidal_free(self) -> bool:
+        return (self.tidal_slots > 0 and tidal_cooling_down() <= 0 and self.b.has_creds()
+                and Catalog._tidal_inflight < self.tidal_slots)
+
+    async def _tidal(self, fn, timeout: float = 25.0, force: bool = False):
         if tidal_cooling_down() > 0 or not self.b.has_creds():
             return _FAIL
+        if not force and not self.tidal_free():
+            return _FAIL
+        Catalog._tidal_inflight += 1
         try:
             r = await asyncio.wait_for(fn(), timeout)
         except Exception:  # noqa: BLE001  (429 turned into a timeout, network trouble, ...)
             return _FAIL
+        finally:
+            Catalog._tidal_inflight -= 1
         self.used.add("tidal")
         return r
 
     async def _deezer_artist(self, name: str) -> dict | None:
         k = norm(name)
-        if k in self._dz_artists:
-            return self._dz_artists[k]
-        hit = None
+        hit = self._get(f"artist:d:{k}", "artist")
+        if hit is not _MISS:
+            return hit
         try:
             d = await self.dz._get("/search/artist", {"q": name, "limit": 10})
             raw = next((a for a in d.get("data", []) if norm(a.get("name")) == k), None)
             hit = Deezer.artist(raw) if raw else None
         except Exception:  # noqa: BLE001
-            hit = None
-        self._dz_artists[k] = hit
+            return None  # not cached: try again next time
+        self.cache.put(f"artist:d:{k}", hit)
+        return hit
+
+    async def _tidal_artist(self, name: str, force: bool = False):
+        k = norm(name)
+        hit = self._get(f"artist:t:{k}", "artist")
+        if hit is not _MISS:
+            return hit
+        r = await self._tidal(lambda: self.b.search("artist", name), force=force)
+        if r is _FAIL:
+            return _FAIL
+        hit = next((it for it in r[:10] if norm(it.get("name")) == k), None)
+        if hit:
+            hit = {x: hit.get(x) for x in ("id", "name", "picture", "popularity")}
+        self.cache.put(f"artist:t:{k}", hit)
         return hit
 
     async def find_artist(self, name: str) -> dict | None:
@@ -2408,13 +2552,27 @@ class Catalog:
         for candidate in dict.fromkeys([name, re.split(r",|;| feat\.? | ft\.? ", name, flags=re.I)[0].strip()]):
             if not candidate:
                 continue
-            r = await self._tidal(lambda c=candidate: self.b.search("artist", c))
-            if r is not _FAIL:
-                hit = next((it for it in r[:10] if norm(it.get("name")) == norm(candidate)), None)
-            else:
+            k = norm(candidate)
+            cached_t = self._get(f"artist:t:{k}", "artist")
+            if cached_t is not _MISS and cached_t:
+                return cached_t
+            cached_d = self._get(f"artist:d:{k}", "artist")
+            if cached_d is not _MISS and cached_d:
                 self.used.add("deezer")
-                hit = await self._deezer_artist(candidate)
-            if hit:
+                return cached_d
+            if cached_t is None and cached_d is None:
+                continue  # neither has it (checked recently)
+            hit = _FAIL
+            if cached_t is _MISS and self.tidal_free():
+                hit = await self._tidal_artist(candidate)
+            if hit is _FAIL or hit is None:
+                d = await self._deezer_artist(candidate)
+                if d:
+                    self.used.add("deezer")
+                    return d
+                if hit is _FAIL and cached_t is _MISS:  # Deezer doesn't know them: ask Tidal even if it's busy
+                    hit = await self._tidal_artist(candidate, force=True)
+            if hit and hit is not _FAIL:
                 return hit
         return None
 
@@ -2425,46 +2583,77 @@ class Catalog:
         return await self._deezer_artist(artist.get("name", ""))
 
     async def similar(self, artist: dict) -> list[dict]:
-        if not str(artist.get("id", "")).startswith("dz:"):
+        aid = str(artist.get("id", ""))
+        hit = self._get(f"similar:{aid}", "similar")
+        if hit is not _MISS:
+            return hit
+        if not aid.startswith("dz:"):
             r = await self._tidal(lambda: self.b.api(f"artists/{artist['id']}/similar"))
             if r is not _FAIL:
-                return r.get("items", [])
+                out = [{x: a.get(x) for x in ("id", "name", "picture", "popularity")} for a in r.get("items", [])]
+                self.cache.put(f"similar:{aid}", out)
+                return out
         dz = await self._as_deezer(artist)
         if not dz:
             return []
+        key = f"similar:{dz['id']}"
+        hit = self._get(key, "similar")
+        if hit is not _MISS:
+            return hit
         try:
             d = await self.dz._get(f"/artist/{str(dz['id'])[3:]}/related", {"limit": 25})
-            return [Deezer.artist(a) for a in d.get("data", [])]
+            out = [Deezer.artist(a) for a in d.get("data", [])]
         except Exception:  # noqa: BLE001
             return []
+        self.cache.put(key, out)
+        return out
 
     async def albums(self, artist: dict, eps: bool) -> list[dict]:
-        if not str(artist.get("id", "")).startswith("dz:"):
+        aid = str(artist.get("id", ""))
+        hit = self._get(f"albums:{aid}:{int(eps)}", "albums")
+        if hit is not _MISS:
+            return hit
+        if not aid.startswith("dz:"):
             async def tidal():
-                out = (await self.b.api(f"artists/{artist['id']}/albums")).get("items", [])
+                out = (await self.b.api(f"artists/{artist['id']}/albums", {"limit": 100})).get("items", [])
                 if eps:
                     out += (await self.b.api(f"artists/{artist['id']}/albums",
-                                             {"filter": "EPSANDSINGLES"})).get("items", [])
+                                             {"filter": "EPSANDSINGLES", "limit": 100})).get("items", [])
                 return out
             r = await self._tidal(tidal, timeout=40)
             if r is not _FAIL:
-                return r
+                out = [{k: x.get(k) for k in _RELEASE_KEYS if k in x} for x in r]
+                self.cache.put(f"albums:{aid}:{int(eps)}", out)
+                return out
         dz = await self._as_deezer(artist)
         if not dz:
             return []
+        key = f"albums:{dz['id']}:{int(eps)}"
+        hit = self._get(key, "albums")
+        if hit is not _MISS:
+            return hit
         try:
             num = str(dz["id"])[3:]
             d = await self.dz._get(f"/artist/{num}/albums", {"limit": 300})
             out = [Deezer.album(a, {"id": num, "name": dz.get("name", "")}) for a in d.get("data", [])]
         except Exception:  # noqa: BLE001
             return []
-        return [a for a in out if (a["type"] == "ALBUM" or (eps and a["type"] in ("EP", "SINGLE")))]
+        out = [a for a in out if (a["type"] == "ALBUM" or (eps and a["type"] in ("EP", "SINGLE")))]
+        self.cache.put(key, out)
+        return out
 
     async def track_radio(self, song: dict) -> list[dict]:
-        """Songs like this one: Tidal's track radio, or (while Tidal is rate-limiting) Deezer's radio for the
-        song's artist. Returns Tidal-shaped track dicts (each has an artist and an album)."""
+        """Songs like this one: Tidal's track radio, or (while Tidal is busy or rate-limiting) Deezer's radio for
+        the song's artist. Returns Tidal-shaped track dicts (each has an artist and an album)."""
         title, artist = song.get("title", ""), song.get("artist", "")
+        key = f"radio:{norm(artist)}|{norm(title)}"
+        hit = self._get(key, "radio")
+        if hit is not _MISS:
+            return hit
         q = f"{artist} {title}"
+
+        def slim(items):
+            return [{"artist": x.get("artist"), "artists": x.get("artists")} for x in items]
 
         async def tidal():
             items = await self.b.search("track", q)
@@ -2476,6 +2665,7 @@ class Catalog:
 
         r = await self._tidal(tidal)
         if r is not _FAIL and r:
+            self.cache.put(key, slim(r))
             return r
         try:
             d = await self.dz._get("/search/track", {"q": q, "limit": 5})
@@ -2486,15 +2676,17 @@ class Catalog:
                 return []
             self.used.add("deezer")
             rd = await self.dz._get(f"/artist/{hit['artist']['id']}/radio", {"limit": 50})
-            return [Deezer.track(x) for x in rd.get("data", [])]
+            out = [Deezer.track(x) for x in rd.get("data", [])]
         except Exception:  # noqa: BLE001
             return []
+        self.cache.put(key, slim(out))
+        return out
 
     def source_note(self) -> str:
         if "deezer" in self.used and "tidal" in self.used:
-            return " (Tidal was rate-limiting, so part of this came from Deezer)"
+            return " (Tidal and Deezer shared the work, so it went faster)"
         if "deezer" in self.used:
-            return " (from Deezer — Tidal was rate-limiting)"
+            return " (from Deezer's catalogue — downloads still come from Tidal)"
         return ""
 
 

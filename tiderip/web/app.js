@@ -117,7 +117,7 @@ function card(type, data, title, sub, image, round = false) {
   return `<div class="card ${round ? 'round' : ''}" data-k="${k}"><div class="img"><img loading="lazy" src="${image}" alt=""><button class="dl" data-dl="${k}" title="Download">⬇</button></div>
     <div class="t" title="${esc(title)}">${esc(title)}</div><div class="s${q ? ' q' : ''}">${q ? '✓ Queued · ' : ''}${esc(sub)}</div></div>`;
 }
-function trackTable(tracks, { thumbs = false, albumArtist = '', highlight = null, numbers = true } = {}) {
+function trackTable(tracks, { thumbs = false, albumArtist = '', highlight = null, numbers = true, owned = null } = {}) {
   const multi = tracks.some((t) => (t.volumeNumber || 1) > 1);
   const rows = tracks.map((t, i) => {
     const k = keep('track', t);
@@ -127,7 +127,7 @@ function trackTable(tracks, { thumbs = false, albumArtist = '', highlight = null
     return `<tr class="r${isQueued('track', t) ? ' q' : ''}${na ? ' na' : ''}${String(t.id) === String(highlight) ? ' sel' : ''}" data-k="${k}">
       <td class="n">${no}</td>
       <td><div class="cell">${thumbs ? `<img class="th" loading="lazy" src="${img(t.album?.cover, 160)}" alt="">` : ''}<div><span class="tt">${esc(t.title)}${t.version ? ` (${esc(t.version)})` : ''}</span>${E(t)}
-        ${a && a !== albumArtist ? `<div class="ta">${esc(a)}</div>` : ''}${na ? '<div class="ta">Not available on Tidal in your region</div>' : ''}</div></div></td>
+        ${a && a !== albumArtist ? `<div class="ta">${esc(a)}</div>` : ''}${na ? '<div class="ta">Not available on Tidal in your region</div>' : ''}${owned && owned.has(String(t.id)) ? '<div class="ta have">✓ In your library</div>' : ''}</div></div></td>
       ${thumbs ? `<td class="ta">${esc(t.album?.title || '')}</td>` : ''}
       <td class="x"><button class="rowdl" data-dl="${k}" title="Download this song">⬇</button></td>
       <td class="d">${dur(t.duration)}</td></tr>`;
@@ -331,7 +331,9 @@ async function pageArtist(id, params) {
       <div class="meta">${nAlb} albums • ${rel.length - nAlb} EPs &amp; singles</div></div></div>
     <div class="actions"><button class="pill primary" ${rel.length ? '' : 'disabled'} onclick="confirm('Download all ${rel.length} releases by ' + ${JSON.stringify(JSON.stringify(a.name))} + '?') && download([REG.get('${k}')])">⬇ Download everything</button>
       ${selButton('sel-alb')}<span class="dim small">Tip: Ctrl/Shift-click covers to pick several</span></div>
-    <div class="page"><div class="row" style="margin:18px 0 14px"><h2 style="margin:0">Discography</h2>
+    <div class="page"><div id="top-wrap"><div class="row" style="margin:18px 0 8px"><h2 style="margin:0">Popular</h2><span class="grow"></span><span id="top-act"></span></div>
+      <div id="popular"><div class="muted small">Finding their most popular songs…</div></div></div>
+      <div class="row" style="margin:18px 0 14px"><h2 style="margin:0">Discography</h2>
       <div class="chips" id="chips">${['All', 'Albums', 'EPs & Singles'].map((c) => `<button class="chip" data-f="${esc(c)}">${esc(c)}</button>`).join('')}
         <button class="chip miss" id="miss" title="Show only releases that aren't in your library (remasters and deluxe editions count as owned)"><svg viewBox="0 0 24 24" width="13" height="13" style="vertical-align:-2px;margin-right:5px"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.6"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>Not in my library</button></div>
       <span class="small muted" id="libcount"></span></div>
@@ -346,7 +348,31 @@ async function pageArtist(id, params) {
   };
   render();
   if (S.st.library.kind && !isDz(a)) loadOwned().then((okk) => okk && render());
+  loadTop(a);
   loadSimilar(a);
+}
+
+async function loadTop(a) {
+  const el = $('#popular');
+  if (!el) return;
+  let r;
+  try { r = await api(`/api/artist/${a.id}/top?n=${encodeURIComponent(a.name || '')}`); } catch { $('#top-wrap')?.remove(); return; }
+  if (!$('#popular')) return;
+  const tracks = r.tracks || [];
+  if (!tracks.length) { $('#top-wrap').remove(); return; }
+  const owned = new Set(r.owned || []);
+  let more = false;
+  const draw = () => {
+    const shown = more ? tracks : tracks.slice(0, 5);
+    el.innerHTML = trackTable(shown, { thumbs: true, albumArtist: a.name, numbers: false, owned })
+      + (tracks.length > 5 ? `<button class="ghost small b" id="top-more" style="margin-top:6px">${more ? 'Show less' : 'See more'}</button>` : '');
+    if ($('#top-more')) $('#top-more').onclick = () => { more = !more; draw(); };
+    markQueued();
+  };
+  const notOwned = tracks.filter((t) => !owned.has(String(t.id)));
+  $('#top-act').innerHTML = `${r.source === 'deezer' ? '<span class="src" title="From Deezer — matched to Tidal when they download">Deezer</span> ' : ''}<button class="pill sm" id="top-dl">⬇ Download top ${tracks.length}${owned.size ? ` (${notOwned.length} not in your library)` : ''}</button>`;
+  $('#top-dl').onclick = () => download((owned.size ? notOwned : tracks).map((t) => ['track', t]));
+  draw();
 }
 
 async function loadSimilar(a) {
@@ -418,6 +444,7 @@ async function pageForYou() {
   $('#sfilter').oninput = (e) => { S.sfilter = e.target.value; renderSuggest(); };
   $('#shide').onchange = (e) => { S.shide = e.target.checked; renderSuggest(); };
   if (S.suggest.running) { $('#sbtn').disabled = true; $('#sbtn').textContent = 'Working…'; }
+  else if (S.suggest.at > 1) $('#sstat').textContent = `Last updated ${ago(S.suggest.at)}${S.st.settings.auto_discover !== false ? ' — refreshes itself every few days' : ''}.`;
   renderSuggest();
   // always re-checked against your library right now (albums you've added since drop out)
   try {
@@ -506,13 +533,14 @@ async function pageGaps() {
   const st = S.st.settings;
   main(`<div class="page"><h1>Fill the gaps</h1><div class="sub">Albums by artists you already have that aren't in your library yet, albums you only have part of, and albums you have twice. Your library is only read, never changed.</div>
     <div class="box"><div class="row"><b>Library:</b> <span>${esc(S.st.library.text)}</span><a class="pill sm" href="#/settings" onclick="setTimeout(()=>scrollToId('library'),50)">Change</a></div>
-      <div class="row" style="margin-top:12px"><button class="pill primary sm" id="gtop">⌕ Check my top</button><input type="number" id="gn" min="5" max="3000" value="${st.gaps_top ?? 50}"> artists
+      <div class="row" style="margin-top:12px"><button class="pill primary sm" id="gtop">⌕ Check all my artists</button>
         <button class="pill sm" id="gsel">Check selected artists</button><button class="pill sm hidden" id="gstop">■ Stop</button>
         <span class="grow"></span>
         <label class="check"><input type="checkbox" data-g="gaps_eps" ${st.gaps_eps ? 'checked' : ''}> EPs &amp; singles</label>
         <label class="check"><input type="checkbox" data-g="gaps_live" ${st.gaps_live !== false ? 'checked' : ''}> Hide live albums</label>
         <label class="check"><input type="checkbox" data-g="gaps_comp" ${st.gaps_comp !== false ? 'checked' : ''}> Hide hits / compilations</label></div>
-      <div class="progress"><div id="gprog"></div></div><div id="gstat" class="small muted"></div></div>
+      <div class="row" style="margin-top:8px"><label class="check small"><input type="checkbox" id="gauto" ${st.auto_discover !== false ? 'checked' : ''}> Keep this up to date automatically — re-checks once a day in the background, so results are ready when you open this page</label></div>
+      <div class="progress"><div id="gprog"></div></div><div class="row"><span id="gstat" class="small muted"></span><span class="grow"></span><span id="gwhen" class="tiny dim"></span></div></div>
     <div class="toolbar"><div class="chips" id="gtabs">${[['missing', 'Missing albums'], ['partial', 'Incomplete albums'], ['dups', 'Duplicates']].map(([v, t]) => `<button class="chip" data-v="${v}">${t}</button>`).join('')}</div><span class="grow"></span><input id="gfilter" placeholder="Filter artists / albums…" style="width:220px" value="${esc(S.gaps.filter)}"></div>
     <div id="gview-partial" class="hidden"></div><div id="gview-dups" class="hidden"></div>
     <div class="split" id="gview-missing"><div><div class="row" style="justify-content:space-between;margin-bottom:8px"><b>Your artists</b></div>
@@ -520,8 +548,8 @@ async function pageGaps() {
       <div><div class="row" style="justify-content:space-between;margin-bottom:8px"><b id="gright">Missing albums</b>
         <div class="row">${selButton('sel-gaps')}<button class="pill sm" id="gall">⬇ Download everything missing</button></div></div>
         <div class="list" id="gaps-missing"><div class="empty" style="padding:30px">Pick one or more artists on the left.</div></div></div></div></div>`);
-  $('#gtop').onclick = () => gapsScan({ top: +$('#gn').value || 50 });
-  $('#gn').onchange = (e) => saveSetting('gaps_top', +e.target.value);
+  $('#gtop').onclick = () => gapsScan({ top: 0 });
+  $('#gauto').onchange = (e) => saveSetting('auto_discover', e.target.checked);
   $('#gsel').onclick = () => { const a = [...S.gaps.sel]; if (!a.length) return status('Select artists on the left first (Ctrl/Shift-click).', 'warn'); gapsScan({ artists: a }); };
   $('#gstop').onclick = () => api('/api/gaps/stop', { method: 'POST' });
   $('#gall').onclick = gapsDownloadAll;
@@ -529,9 +557,14 @@ async function pageGaps() {
   $$('[data-g]').forEach((el) => (el.onchange = async () => { await saveSetting(el.dataset.g, el.checked); gapsRenderArtists(); gapsShowMissing(); }));
   $$('#gtabs .chip').forEach((c) => (c.onclick = () => { S.gaps.view = c.dataset.v; store('gview', c.dataset.v); gapsView(); }));
   gapsButtons(); gapsView();
+  if (S.gaps.running) $('#gstat').textContent = S.gaps.lastText || (S.gaps.bg ? 'Checking your artists in the background…' : 'Checking your artists…');
   if (!S.gaps.artists.length && S.st.library.kind) {
-    $('#gstat').textContent = 'Reading your library…';
-    try { const r = await api('/api/gaps/load', { method: 'POST' }); S.gaps.artists = r.artists; $('#gstat').textContent = `Your library: ${r.artists.length} artists. Choose how many to check, or select artists and check those.`; }
+    if (!S.gaps.running) $('#gstat').textContent = 'Reading your library…';
+    try {
+      const r = await api('/api/gaps/load', { method: 'POST' }); S.gaps.artists = r.artists;
+      const n = Object.keys(S.gaps.results).length;
+      if (!S.gaps.running) $('#gstat').textContent = n ? `Your library: ${r.artists.length} artists — ${n} checked.` : `Your library: ${r.artists.length} artists. Press “Check all my artists” — it takes a few minutes the first time, and seconds after that.`;
+    }
     catch (e) { $('#gstat').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
   } else if (!S.st.library.kind) $('#gstat').innerHTML = 'Connect your library in <a href="#/settings" style="text-decoration:underline">Settings</a> first.';
   gapsRenderArtists(); gapsShowMissing();
@@ -608,10 +641,14 @@ async function gapsRenderDups(fresh = false) {
       <td class="ta mono small" style="word-break:break-all">${c.link ? `<a href="${esc(c.link)}" target="_blank" rel="noopener" style="text-decoration:underline">Open in Plex ↗</a> ` : ''}${esc(c.path || '')}</td></tr>`).join('')}</tbody></table></div>`).join('');
   $('#gdre').onclick = () => gapsRenderDups(true);
 }
+const ago = (t) => { const m = (Date.now() / 1000 - t) / 60; return m < 2 ? 'just now' : m < 90 ? `${Math.round(m)} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
 function gapsButtons() {
   if (!$('#gtop')) return;
-  $('#gtop').disabled = S.gaps.running; $('#gsel').disabled = S.gaps.running;
+  const fg = S.gaps.running && !S.gaps.bg;
+  $('#gtop').disabled = fg; $('#gsel').disabled = fg;
   $('#gstop').classList.toggle('hidden', !S.gaps.running);
+  $('#gtop').textContent = S.gaps.artists.length ? `⌕ Check all ${S.gaps.artists.length.toLocaleString()} artists` : '⌕ Check all my artists';
+  $('#gwhen').textContent = S.gaps.at ? `Last full check ${ago(S.gaps.at)}` : '';
   const total = Object.values(S.gaps.results).reduce((n, r) => n + (r.status === 'ok' ? gapVisible(r).length : 0), 0);
   $('#gall').textContent = `⬇ Download everything missing${total ? ` (${total})` : ''}`;
 }
@@ -636,14 +673,18 @@ function gapsShowMissing() {
   const el = $('#gaps-missing');
   if (!el) return;
   S.gaps.sel = new Set($$('#gaps-artists .li.sel').map((x) => x.dataset.artist));
-  const names = [...S.gaps.sel];
-  if (!names.length) { el.innerHTML = '<div class="empty" style="padding:30px">Pick one or more artists on the left.</div>'; $('#gright').textContent = 'Missing albums'; return; }
-  const rows = names.flatMap((n) => gapVisible(S.gaps.results[n]).map((r) => ({ ...r, _artist: n })));
-  $('#gright').textContent = `Missing from your library — ${names.length === 1 ? names[0] : `${names.length} artists`}${rows.length ? ` (${rows.length})` : ''}`;
-  if (!rows.length) { el.innerHTML = `<div class="empty" style="padding:30px">${names.some((n) => !S.gaps.results[n]) ? 'Not checked yet — press “Check selected artists”.' : 'Nothing missing — you have them all ✓'}</div>`; return; }
+  const all = !S.gaps.sel.size;
+  const f = S.gaps.filter.trim().toLowerCase();
+  const names = all ? S.gaps.artists.map((a) => a.artist).filter((n) => S.gaps.results[n] && (!f || n.toLowerCase().includes(f))) : [...S.gaps.sel];
+  let rows = names.flatMap((n) => gapVisible(S.gaps.results[n]).map((r) => ({ ...r, _artist: n })));
+  if (all) rows = rows.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+  const shown = rows.slice(0, 500);
+  $('#gright').textContent = `${all ? 'Everything missing from your library' : `Missing from your library — ${names.length === 1 ? names[0] : `${names.length} artists`}`}${rows.length ? ` (${rows.length.toLocaleString()}${rows.length > shown.length ? ', most popular 500 shown' : ''})` : ''}`;
+  if (!rows.length) { el.innerHTML = `<div class="empty" style="padding:30px">${all ? (Object.keys(S.gaps.results).length ? 'Nothing missing so far ✓' : 'Nothing checked yet — press “Check all my artists”.') : names.some((n) => !S.gaps.results[n]) ? 'Not checked yet — press “Check selected artists”.' : 'Nothing missing — you have them all ✓'}</div>`; return; }
+  rows = shown;
   el.innerHTML = `<table class="tracks"><thead><tr><th>Album</th><th>Year</th><th>Type</th><th>Songs</th><th>Pop.</th><th class="x"></th></tr></thead><tbody>${rows.map((r) => {
     const k = keep('album', r);
-    return `<tr class="r${isQueued('album', r) ? ' q' : ''}" data-k="${k}"><td><div class="cell"><img class="th" loading="lazy" src="${img(r.cover, 160)}" alt=""><div><span class="tt">${esc(r.title)}</span>${E(r)}<div class="ta">${esc(artistOf(r) || r._artist)}</div></div></div></td>
+    return `<tr class="r${isQueued('album', r) ? ' q' : ''}" data-k="${k}"><td><div class="cell"><img class="th" loading="lazy" src="${img(r.cover, 160)}" alt=""><div><span class="tt">${esc(r.title)}</span>${E(r)}${srcBadge(r)}<div class="ta">${esc(artistOf(r) || r._artist)}</div></div></div></td>
       <td class="ta">${yearOf(r)}</td><td class="ta">${esc((r.type || 'album').toLowerCase())}</td><td class="ta">${r.numberOfTracks || ''}</td><td class="ta">${r.popularity ?? ''}</td>
       <td class="x"><button class="rowdl" data-dl="${k}" title="Download">⬇</button></td></tr>`;
   }).join('')}</tbody></table>`;
@@ -653,9 +694,19 @@ async function gapsScan(body) {
   const o = gapOpts();
   try {
     const r = await api('/api/gaps/scan', { method: 'POST', body: { ...body, eps: o.eps, hide_live: o.live, hide_comp: o.comp } });
-    S.gaps.running = true; gapsButtons();
-    $('#gstat').textContent = `Checking ${r.count} artists on Tidal… (about ${Math.max(1, Math.round(r.count * 2.2 / 60))} min the first time; re-checks within 3 days are instant)`;
+    S.gaps.running = true; S.gaps.bg = false; gapsButtons();
+    $('#gstat').textContent = `Checking ${r.count.toLocaleString()} artists… (Tidal and Deezer share the work; artists checked in the last few days are instant)`;
   } catch (e) { fail(e); }
+}
+let gapsTimer = null;
+function gapsRefreshSoon() {  // results stream in fast: redraw at most a few times a second
+  if (gapsTimer) return;
+  gapsTimer = setTimeout(() => {
+    gapsTimer = null;
+    if (!$('#gaps-artists')) return;
+    gapsRenderArtists(); gapsShowMissing(); gapsButtons();
+    if (S.gaps.view === 'partial') gapsRenderPartial();
+  }, 400);
 }
 function gapsDownloadAll() {
   const albums = Object.values(S.gaps.results).filter((r) => r.status === 'ok').flatMap(gapVisible).filter((a) => !isQueued('album', a));
@@ -955,15 +1006,23 @@ function onEvent(ev) {
       else if (box) box.innerHTML = `<div class="err" style="margin-top:12px">Sign-in didn't work: ${esc(d.error)}</div>`;
       break;
     }
-    case 'suggest_progress': if ($('#sprog')) { $('#sprog').style.width = `${d.pct}%`; $('#sstat').textContent = d.text; } status(d.text); break;
-    case 'suggest_done': if (d.quiet) { if (!S.suggest.running) { S.suggest = { ...d, running: false }; renderSuggest(); } break; }
+    case 'suggest_progress': if ($('#sprog')) { $('#sprog').style.width = `${d.pct}%`; $('#sstat').textContent = (d.background ? 'Refreshing in the background: ' : '') + d.text; } if (!d.background) status(d.text); break;
+    case 'suggest_done': if (d.quiet) { S.suggest = { ...d, running: false }; if ($('#sbtn')) { $('#sbtn').disabled = false; $('#sbtn').textContent = '✦ Find suggestions again'; } renderSuggest(); break; }
       S.suggest = { ...d, running: false }; toast(`✦ ${d.for_you.length} suggestions and ${d.new_hot.length} new releases ready`, 'done', () => go('#/foryou'));
       if ($('#sbtn')) { $('#sbtn').disabled = false; $('#sbtn').textContent = '✦ Find suggestions again'; } renderSuggest(); break;
     case 'suggest_failed': S.suggest.running = false; fail(new Error(d.error)); if ($('#sbtn')) { $('#sbtn').disabled = false; $('#sbtn').textContent = '✦ Find suggestions'; } renderSuggest(); break;
-    case 'gap': S.gaps.results[d.artist] = d; gapsRenderArtists(); if (S.gaps.sel.has(d.artist)) gapsShowMissing(); gapsButtons(); if (S.gaps.view === 'partial') gapsRenderPartial(); break;
-    case 'gaps_progress': if ($('#gprog')) { $('#gprog').style.width = `${d.pct}%`; $('#gstat').textContent = d.text; } break;
+    case 'gap': S.gaps.results[d.artist] = d; gapsRefreshSoon(); break;
+    case 'gaps_started': S.gaps.running = true; S.gaps.bg = d.background; gapsButtons(); break;
+    case 'gaps_progress': {
+      const t = (d.background ? 'In the background: ' : '') + d.text;
+      S.gaps.lastText = t;
+      if ($('#gprog')) { $('#gprog').style.width = `${d.pct}%`; $('#gstat').textContent = t; }
+      break;
+    }
     case 'gaps_done': {
-      S.gaps.running = false; gapsButtons();
+      S.gaps.running = false; S.gaps.bg = false; S.gaps.lastText = ''; if (d.at) S.gaps.at = d.at;
+      gapsRefreshSoon(); gapsButtons();
+      if (d.background) break;
       const total = Object.values(S.gaps.results).reduce((n, r) => n + (r.status === 'ok' ? gapVisible(r).length : 0), 0);
       const part = allPartials().length;
       if (total || part) toast(`◐ ${total} albums missing${part ? `, ${part} incomplete` : ''}`, 'done', () => go('#/gaps'));
@@ -988,7 +1047,7 @@ async function loadState() {
   S.queued = new Set(st.queued.map(([t, i]) => `${t}:${i}`));
   S.suggest = { ...st.suggest };
   S.gaps.results = st.gaps.results || {};
-  S.gaps.running = st.gaps.running;
+  S.gaps.running = st.gaps.running; S.gaps.bg = st.gaps.background; S.gaps.at = st.gaps.at;
   if (st.gaps.artists?.length) S.gaps.artists = st.gaps.artists.sort((a, b) => b.owned - a.owned || a.artist.localeCompare(b.artist));
   S.log = st.log || [];
   sidebar(); updateNow();

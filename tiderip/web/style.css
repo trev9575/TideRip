@@ -225,3 +225,4 @@ body.login { display: grid; place-items: center; background: linear-gradient(#1f
 .hcard.h-ok { border-left-color: var(--ok); } .hcard.h-ok .hic { background: #2bd46a22; color: var(--ok); }
 .hcard.h-warn { border-left-color: var(--warn); } .hcard.h-warn .hic { background: #f0b45a22; color: var(--warn); }
 .hcard.h-bad { border-left-color: var(--err); } .hcard.h-bad .hic { background: #f26b6b22; color: var(--err); }
+.ta.have { color: #7fbf9a; font-size: 12px; }
